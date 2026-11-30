@@ -639,6 +639,12 @@ def normalize_openapi_document(document: dict[str, Any]) -> NormalizationResult:
         return NormalizationResult(api=api, diagnostics=diagnostics)
     except OpenAPINormalizationError:
         raise
+    except RecursionError as exc:
+        # Models detach the schemas they keep with a recursive copy, so a schema nested
+        # beyond the interpreter's recursion limit cannot be represented.
+        raise OpenAPINormalizationError(
+            "Validated OpenAPI data is nested too deeply to be represented by the API Model."
+        ) from exc
     except ValidationError as exc:
         raise OpenAPINormalizationError(
             "Validated OpenAPI data could not be represented by the API Model."

@@ -1,7 +1,7 @@
 # API Sentinel — Development Roadmap
 
 **Document status:** Initial proposal  
-**Last updated:** 2026-11-27
+**Last updated:** 2026-11-29
 
 ## 1. Development Strategy
 
@@ -115,6 +115,7 @@ Implemented so far:
 - Schema `format` support for a closed set (`int32`, `int64`, `float`, `double`, `date`, `date-time`, `uuid`, `email`): type compatibility rules, deterministic fixed values, restricted validation profiles for `date-time`, `uuid` and `email`, `format: password` accepted as a string annotation only, and implicit numeric ranges in numeric boundary generation. Wrong-format negative cases are not generated; other request media types and `style`/`explode` remain unsupported.
 - Annotation objects `xml` and `externalDocs` in request schemas: form checks only, with URI syntax checks done by the Generator; they never affect generated values (details in `AGENTS.md` §12).
 - Failure isolation: an unsupported schema in one negative step does not stop the other negative steps of the endpoint.
+- Phase 4, Step 1/8 (schema generation safety): typed Parser and Normalizer errors for pathological nesting and oversized numbers; no raw numeric exceptions in the Generator (`numeric_value_too_large`); diagnostics for unsupported keywords in optional locations; `contradictory_schema_constraints` and `schema_generation_limit_exceeded` replace `no_positive_schema_value` for those cases. Limits: no contradiction checks for optional properties, `pattern` or `format`; no composition or `contains` evaluation.
 - Request schema `additionalProperties` (boolean or schema object): enforced when validating example, default, enum and const candidates, which may keep undeclared properties that satisfy it; synthesized values contain declared properties only (no invented map keys). An unsupported or unresolvable `additionalProperties` schema rejects only the candidate being validated. No negative cases target additional properties, and `patternProperties`, `minProperties` and `maxProperties` remain unsupported.
 - String `pattern` (bounded subset): validates existing example, default, enum, const, fallback, boundary and array item candidates only (no synthesis, no pattern-violation cases); limits of 128 characters, 128 quantifier bounds, 128-code-point candidates, 2,000 / 20,000 evaluations and 500,000 / 4,000,000 weighted work units per endpoint / suite, with `generation_pattern_budget_exceeded`. Parser acceptance does not guarantee Generator support.
 

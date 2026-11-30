@@ -9,6 +9,7 @@ import math
 import re
 from datetime import date
 from decimal import Decimal, InvalidOperation, localcontext
+from fractions import Fraction
 from functools import lru_cache
 from hashlib import sha256
 from types import MappingProxyType
@@ -114,6 +115,11 @@ _EMAIL_LOCAL_PATTERN = re.compile(r"[A-Za-z0-9._%+-]+")
 _EMAIL_LABEL_PATTERN = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?")
 _MAX_DEPTH = 32
 _MAX_COLLECTION_SIZE = 100
+# CPython refuses to convert an integer with more than 4,300 decimal digits to text
+# (and back) by default, so a larger integer cannot be serialized or reported. A
+# numeric schema keyword above this size is diagnosed instead of being processed.
+_MAX_INTEGER_DIGITS = 4300
+_INTEGER_LIMIT = 10**_MAX_INTEGER_DIGITS
 _SCHEMA_REFERENCE_PREFIX = "#/components/schemas/"
 _SCHEMA_REFERENCE_ANNOTATIONS = {"description", "title", "summary"}
 # Component schemas for the generation call in progress. Set by
@@ -130,6 +136,10 @@ _SCHEMA_COMPONENTS: ContextVar[Mapping[str, Schema]] = ContextVar(
 # exponentially large schema graph.
 _MAX_ENDPOINT_EXPANSIONS = 10_000
 _MAX_SUITE_EXPANSIONS = 100_000
+# The scan for unsupported schemas in omitted locations (_omitted_schema_issues) has its
+# own limit, so it never uses the expansion budget above. It counts the references that
+# one scan of one request schema resolves; every distinct reference is resolved once.
+_MAX_OMITTED_SCAN_REFERENCE_STEPS = 10_000
 _MAX_ENDPOINT_CASES = 1_000
 _MAX_SUITE_CASES = 50_000
 _MAX_ENDPOINT_DIAGNOSTICS = 100
@@ -468,6 +478,7 @@ def _generate_suite(result: NormalizationResult, budget: _GenerationBudget) -> G
     endpoints = result.api.endpoints
     for index, endpoint in enumerate(endpoints):
         budget.begin_endpoint()
+        first_diagnostic = len(diagnostics)
         step_name = "positive_baseline"
         exhausted: _BudgetExhausted | None = None
         try:
@@ -475,7 +486,7 @@ def _generate_suite(result: NormalizationResult, budget: _GenerationBudget) -> G
                 budget, lambda: _generate_endpoint(endpoint, result.api)
             )
             if exhausted is None:
-                positive, parameter_diagnostics = positive
+                positive, parameter_diagnostics, omitted_schema = positive
                 cases.append(positive)
                 diagnostics.extend(budget.admit(parameter_diagnostics))
                 for step_name, step in _negative_steps(endpoint, positive, result.api):
@@ -492,6 +503,17 @@ def _generate_suite(result: NormalizationResult, budget: _GenerationBudget) -> G
                     step_cases, step_diagnostics = step_result
                     cases.extend(step_cases)
                     diagnostics.extend(budget.admit(step_diagnostics))
+                if exhausted is None:
+                    reported = {
+                        (item.code, item.source_pointer) for item in diagnostics[first_diagnostic:]
+                    }
+                    diagnostics.extend(
+                        budget.admit(
+                            item
+                            for item in omitted_schema
+                            if (item.code, item.source_pointer) not in reported
+                        )
+                    )
         except _UnsupportedOperation as issue:
             # Only the positive baseline can fail here: the endpoint is skipped.
             diagnostics.extend(
@@ -1722,7 +1744,7 @@ def _array_bound_negative_cases(
             if length > _MAX_COLLECTION_SIZE:
                 report(
                     "array_bound_no_safe_candidate",
-                    f"A violating array would need {length} items, above the limit of {_MAX_COLLECTION_SIZE}.",
+                    f"A violating array would need {_integer_text(length)} items, above the limit of {_MAX_COLLECTION_SIZE}.",
                     constraint_pointer,
                 )
                 continue
@@ -3464,7 +3486,8 @@ def _as_decimal(value: Any) -> Decimal | None:
     if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
         return None
     try:
-        result = Decimal(str(value))
+        # An integer converts exactly without a text round trip, which CPython limits.
+        result = Decimal(value) if isinstance(value, int) else Decimal(str(value))
     except InvalidOperation:
         return None
     return result if result.is_finite() else None
@@ -3490,7 +3513,8 @@ def _decimal_ceil_units(value: Decimal, step: Decimal) -> int:
 
 def _decimal_product(units: int, step: Decimal) -> Decimal:
     # Size precision from both factors so Decimal's default context cannot round.
-    precision = len(str(abs(units))) + len(step.as_tuple().digits) + 4
+    # An integer has at most bit_length * log10(2) + 1 digits; no text conversion is needed.
+    precision = int(abs(units).bit_length() * 0.30103) + 2 + len(step.as_tuple().digits) + 4
     with localcontext() as context:
         context.prec = max(context.prec, precision)
         return Decimal(units) * step
@@ -3723,8 +3747,14 @@ def _reserved_header_diagnostic(
 
 def _generate_endpoint(
     endpoint: Endpoint, api: ApiModel
-) -> tuple[GeneratedTestCase, tuple[GenerationDiagnostic, ...]]:
+) -> tuple[
+    GeneratedTestCase, tuple[GenerationDiagnostic, ...], tuple[GenerationDiagnostic, ...]
+]:
+    """Return the baseline case, its diagnostics and the endpoint's omitted-schema
+    diagnostics. The last group belongs to this call only; the caller reports it
+    after the negative steps."""
     root = _endpoint_pointer(endpoint)
+    omitted_schema: list[GenerationDiagnostic] = []
     parameters: list[GeneratedParameterValue] = []
     parameter_diagnostics: list[GenerationDiagnostic] = []
     path_names: set[str] = set()
@@ -3802,7 +3832,9 @@ def _generate_endpoint(
     body_provenance: tuple[str, ...] = ()
     ignored_media_types: list[GenerationDiagnostic] = []
     try:
-        body, body_provenance = _generate_body(endpoint, api, root, ignored_media_types)
+        body, body_provenance = _generate_body(
+            endpoint, api, root, ignored_media_types, omitted_schema
+        )
     except _UnsupportedOperation as issue:
         # An optional (or not known to be required) body that this stage cannot
         # generate is reported, and the baseline simply has no body. Only this
@@ -3833,7 +3865,7 @@ def _generate_endpoint(
         response_expectations=expectations,
         provenance=(root, *body_provenance),
     )
-    return case, tuple(parameter_diagnostics)
+    return case, tuple(parameter_diagnostics), tuple(omitted_schema)
 
 
 _REQUEST_BODY_REFERENCE_PREFIX = "#/components/requestBodies/"
@@ -3969,9 +4001,11 @@ def _generate_body(
     api: ApiModel,
     endpoint_pointer: str,
     ignored: list[GenerationDiagnostic],
+    omitted: list[GenerationDiagnostic],
 ) -> tuple[GeneratedBody | None, tuple[str, ...]]:
     """Generate the baseline body; declarations that were not selected are
-    appended to `ignored` as soon as the selection is made."""
+    appended to `ignored` as soon as the selection is made, and unsupported schemas
+    in omitted locations to `omitted`."""
     version = api.openapi_version
     endpoint_entry = endpoint.request_body
     if endpoint_entry is None:
@@ -4034,6 +4068,36 @@ def _generate_body(
         direction="request",
         unusable=unusable_examples,
     )
+    scan_issues, scan_incomplete = _omitted_schema_issues(
+        raw, version, resolved_pointer, "request"
+    )
+    for issue in scan_issues:
+        omitted.append(
+            _unsupported_diagnostic(
+                _UnsupportedOperation(
+                    issue.code,
+                    f"{issue} It lies in a part of the schema that generated "
+                    "requests omit, so no test case covers it.",
+                    issue.pointer,
+                    issue.reference_uri,
+                ),
+                endpoint,
+            )
+        )
+    if scan_incomplete:
+        omitted.append(
+            _unsupported_diagnostic(
+                _UnsupportedOperation(
+                    "omitted_schema_scan_incomplete",
+                    "The scan of the parts of this schema that generated requests omit "
+                    f"stopped after {_MAX_OMITTED_SCAN_REFERENCE_STEPS} resolved schema "
+                    "references. Unsupported keywords in the rest of those parts may be "
+                    "unreported. Generated test cases are not affected.",
+                    resolved_pointer,
+                ),
+                endpoint,
+            )
+        )
     return (
         GeneratedBody(media_type=selection.key, value=deepcopy(value)),
         tuple(
@@ -4856,12 +4920,20 @@ def _example_value(example: Any, pointer: str) -> tuple[Any, str]:
     return example["value"], _child(pointer, "value")
 
 
-def _follow_schema_reference(raw: Any, pointer: str) -> tuple[Any, str, tuple[str, ...]]:
+def _follow_schema_reference(
+    raw: Any,
+    pointer: str,
+    *,
+    charge: bool = True,
+    on_hop: Callable[[], None] | None = None,
+) -> tuple[Any, str, tuple[str, ...]]:
     """Follow local #/components/schemas references to a non-reference schema.
 
     Returns the schema, the pointer of its declaration and the reference URIs
     followed, in order. A schema without $ref is returned unchanged. Only
-    annotation keywords may sit next to $ref.
+    annotation keywords may sit next to $ref. Each hop is charged to the expansion
+    budget unless `charge` is false; `on_hop`, when given, is called once for every
+    target that is found.
     """
     followed: list[str] = []
     components = _SCHEMA_COMPONENTS.get()
@@ -4903,7 +4975,10 @@ def _follow_schema_reference(raw: Any, pointer: str) -> tuple[Any, str, tuple[st
                 current_pointer,
                 uri,
             )
-        _charge_expansion(current_pointer, uri)
+        if charge:
+            _charge_expansion(current_pointer, uri)
+        if on_hop is not None:
+            on_hop()
         raw = target.raw
         current_pointer = _pointer("components", "schemas", name)
     return raw, current_pointer, tuple(followed)
@@ -4994,11 +5069,124 @@ def _select_value(
             return value, pointer
     if unusable:
         raise unusable[0]
+    if (issue := _constraint_issue(schema, version, pointer)) is not None:
+        raise issue
     raise _UnsupportedOperation(
         "no_positive_schema_value",
         "No deterministic fallback satisfies the supported schema constraints.",
         pointer,
     )
+
+
+def _constraint_issue(
+    schema: dict[str, Any], version: str, pointer: str
+) -> _UnsupportedOperation | None:
+    """Say why no value exists or can be generated, when the constraints show it.
+
+    Called only after every candidate failed. `contradictory_schema_constraints` means
+    that no value of the declared type can satisfy the keywords together, so any
+    generator would fail. `schema_generation_limit_exceeded` means that values exist
+    but need more than the generator builds. Anything else returns None and keeps
+    the generic diagnostic. A contradiction is claimed only for a schema with a single
+    declared non-null type that does not admit null, because other values would
+    still be valid for any other schema.
+    """
+    if "type" not in schema:
+        return None
+    types = _types(schema["type"], version, _child(pointer, "type"))
+    if "null" in types or (version.startswith("3.0.") and schema.get("nullable") is True):
+        return None
+    kind = types[0]
+
+    def contradiction(message: str, keyword: str) -> _UnsupportedOperation:
+        return _UnsupportedOperation(
+            "contradictory_schema_constraints", message, _child(pointer, keyword)
+        )
+
+    if kind in ("string", "array"):
+        low_key, high_key, unit = (
+            ("minLength", "maxLength", "characters") if kind == "string" else ("minItems", "maxItems", "items")
+        )
+        low = schema.get(low_key, 0)
+        if high_key in schema and low > schema[high_key]:
+            return contradiction(
+                f"{low_key} ({_integer_text(low)}) is greater than {high_key} "
+                f"({_integer_text(schema[high_key])}), so no {kind} satisfies both.",
+                high_key,
+            )
+        if low > _MAX_COLLECTION_SIZE:
+            return _UnsupportedOperation(
+                "schema_generation_limit_exceeded",
+                f"{low_key} is {_integer_text(low)}; the generator builds at most "
+                f"{_MAX_COLLECTION_SIZE} {unit}. The schema itself is satisfiable.",
+                _child(pointer, low_key),
+            )
+        return None
+    if kind not in ("integer", "number"):
+        return None
+
+    lower = _tightest_bound(schema, version, "minimum", "exclusiveMinimum")
+    upper = _tightest_bound(schema, version, "maximum", "exclusiveMaximum")
+    if lower is not None and upper is not None:
+        (low, low_strict, low_key), (high, high_strict, high_key) = lower, upper
+        if low > high or (low == high and (low_strict or high_strict)):
+            relation = (
+                "is greater than"
+                if low > high
+                else "equals, with at least one of them exclusive,"
+            )
+            return contradiction(
+                f"{low_key} ({_decimal_key(low)}) {relation} {high_key} "
+                f"({_decimal_key(high)}), so no number satisfies both.",
+                high_key,
+            )
+    multiple = _as_decimal(schema.get("multipleOf"))
+    if multiple is not None and multiple <= 0:
+        return None
+    # An integer must also lie on the lattice of its steps: the multiples of p for
+    # multipleOf p/q in lowest terms, or every integer without multipleOf.
+    step = Fraction(abs(multiple.as_integer_ratio()[0])) if multiple is not None and kind == "integer" else (
+        Fraction(multiple) if multiple is not None else (Fraction(1) if kind == "integer" else None)
+    )
+    if step is None or lower is None or upper is None:
+        return None
+    (low, low_strict, _), (high, high_strict, high_key) = lower, upper
+    units = math.ceil(Fraction(low) / step)
+    if low_strict and units * step == Fraction(low):
+        units += 1
+    candidate = units * step
+    if candidate > Fraction(high) or (candidate == Fraction(high) and high_strict):
+        what = "integer" if kind == "integer" else "number"
+        if multiple is not None:
+            return contradiction(
+                f"No {what} that is a multiple of {_decimal_key(multiple)} lies in the range "
+                f"allowed by {lower[2]} and {high_key}.",
+                "multipleOf",
+            )
+        return contradiction(
+            f"No integer lies in the range allowed by {lower[2]} and {high_key}.", high_key
+        )
+    return None
+
+
+def _tightest_bound(
+    schema: dict[str, Any], version: str, inclusive_key: str, exclusive_key: str
+) -> tuple[Decimal, bool, str] | None:
+    """The strictest lower or upper bound as (value, is_exclusive, keyword), or None."""
+    found: list[tuple[Decimal, bool, str]] = []
+    value = _as_decimal(schema.get(inclusive_key))
+    if value is not None:
+        # In OpenAPI 3.0 a boolean exclusiveMinimum/Maximum makes the bound exclusive.
+        exclusive = version.startswith("3.0.") and schema.get(exclusive_key) is True
+        found.append((value, exclusive, exclusive_key if exclusive else inclusive_key))
+    if not version.startswith("3.0."):
+        value = _as_decimal(schema.get(exclusive_key))
+        if value is not None:
+            found.append((value, True, exclusive_key))
+    if not found:
+        return None
+    lower = inclusive_key == "minimum"
+    return max(found, key=lambda b: (b[0] if lower else -b[0], b[1]))
 
 
 def _distinct_item_values(
@@ -5050,6 +5238,146 @@ def _distinct_item_values(
     return values if len(values) >= count else []
 
 
+def _keyword_issue(raw: dict[str, Any], version: str, pointer: str) -> _UnsupportedOperation | None:
+    """The first unsupported composition or keyword of one schema node, if any."""
+    composition = _COMPOSITIONS.intersection(raw)
+    if composition:
+        key = sorted(composition)[0]
+        return _UnsupportedOperation(
+            "unsupported_schema_composition", f"Schema composition '{key}' is unsupported.", _child(pointer, key)
+        )
+    unsupported = sorted(
+        key for key in raw if key not in _SCHEMA_KEYS and not key.startswith("x-")
+    )
+    if unsupported:
+        key = unsupported[0]
+        return _UnsupportedOperation(
+            "unsupported_schema_keyword",
+            f"Schema keyword '{key}' is outside the supported subset.",
+            _child(pointer, key),
+        )
+    if "nullable" in raw and not version.startswith("3.0."):
+        return _UnsupportedOperation(
+            "unsupported_schema_keyword", "nullable is interpreted only for OpenAPI 3.0.",
+            _child(pointer, "nullable")
+        )
+    return None
+
+
+class _OmittedScanLimit(Exception):
+    """The reference step limit of one omitted-schema scan was reached."""
+
+
+def _omitted_schema_issues(
+    raw: Any, version: str, pointer: str, direction: str
+) -> tuple[list[_UnsupportedOperation], bool]:
+    """Unsupported keywords in schemas that generated requests leave out.
+
+    _check_schema looks only at required properties and at `items` when minItems is
+    positive, so an unsupported keyword anywhere else would go unreported. This walks
+    the remaining locations (optional properties, `items` without a required
+    minimum and the `additionalProperties` schema) and reports each unsupported
+    composition or keyword once, at its own pointer. It visits every schema location
+    once, so a recursive or shared schema is neither repeated nor reported twice. It
+    runs only for a schema that _check_schema accepted. An unusable reference or a
+    nesting beyond the depth limit is left unreported here, as before.
+
+    The scan does not use the expansion budget. Its own limit is
+    _MAX_OMITTED_SCAN_REFERENCE_STEPS resolved references; each distinct reference is
+    resolved once and the result, including a failure, is reused within the scan.
+    Returns the issues found and whether the scan was incomplete because the limit
+    was reached.
+    """
+    issues: list[_UnsupportedOperation] = []
+    visited: set[tuple[str, bool]] = set()
+    reported: set[tuple[str, str]] = set()
+    resolved_references: dict[str, tuple[Any, str] | None] = {}
+    steps = 0
+
+    def count_step() -> None:
+        nonlocal steps
+        # Called when a reference target is found, before it is used: the target
+        # that would be number N + 1 is refused, so at most N are ever processed.
+        if steps >= _MAX_OMITTED_SCAN_REFERENCE_STEPS:
+            raise _OmittedScanLimit
+        steps += 1
+
+    def resolve(node: Any, node_pointer: str) -> tuple[Any, str] | None:
+        if not isinstance(node, dict):
+            return None
+        uri = _reference_uri(node)
+        if uri is None:
+            return node, node_pointer
+        if any(
+            key != "$ref"
+            and key not in _SCHEMA_REFERENCE_ANNOTATIONS
+            and not key.startswith("x-")
+            for key in node
+        ):
+            return None
+        if uri not in resolved_references:
+            try:
+                target, target_pointer, _ = _follow_schema_reference(
+                    {"$ref": uri}, node_pointer, charge=False, on_hop=count_step
+                )
+                resolved_references[uri] = (target, target_pointer)
+            except _UnsupportedOperation:
+                resolved_references[uri] = None
+        return resolved_references[uri]
+
+    def visit(node: Any, node_pointer: str, depth: int, omitted: bool) -> None:
+        if depth > _MAX_DEPTH:
+            return
+        resolved = resolve(node, node_pointer)
+        if resolved is None:
+            return
+        target, target_pointer = resolved
+        if not isinstance(target, dict) or (target_pointer, omitted) in visited:
+            return
+        visited.add((target_pointer, omitted))
+        if omitted and (issue := _keyword_issue(target, version, target_pointer)) is not None:
+            if (issue.code, issue.pointer) not in reported:
+                reported.add((issue.code, issue.pointer))
+                issues.append(issue)
+        properties = target.get("properties")
+        required = target.get("required")
+        required_names = set(required) if isinstance(required, list) else set()
+        if isinstance(properties, dict):
+            for name in sorted(properties):
+                child_pointer = _child(target_pointer, "properties", name)
+                child = resolve(properties[name], child_pointer)
+                if child is None:
+                    continue  # an unusable reference is left unreported here
+                if (
+                    direction == "request"
+                    and isinstance(child[0], dict)
+                    and child[0].get("readOnly") is True
+                ):
+                    continue
+                visit(properties[name], child_pointer, depth + 1, omitted or name not in required_names)
+        if "items" in target:
+            minimum = target.get("minItems", 0)
+            visit(
+                target["items"],
+                _child(target_pointer, "items"),
+                depth + 1,
+                omitted or not (isinstance(minimum, int) and minimum > 0),
+            )
+        if isinstance(target.get("additionalProperties"), dict):
+            visit(
+                target["additionalProperties"],
+                _child(target_pointer, "additionalProperties"),
+                depth + 1,
+                True,
+            )
+
+    try:
+        visit(raw, pointer, 0, False)
+    except _OmittedScanLimit:
+        return issues, True
+    return issues, False
+
+
 def _check_schema(
     raw: Any,
     version: str,
@@ -5073,27 +5401,8 @@ def _check_schema(
     if _reference_uri(raw):
         target, target_pointer, _ = _follow_schema_reference(raw, pointer)
         return _check_schema(target, version, target_pointer, direction, depth + 1, meter)
-    composition = _COMPOSITIONS.intersection(raw)
-    if composition:
-        key = sorted(composition)[0]
-        raise _UnsupportedOperation(
-            "unsupported_schema_composition", f"Schema composition '{key}' is unsupported.", _child(pointer, key)
-        )
-    unsupported = sorted(
-        key for key in raw if key not in _SCHEMA_KEYS and not key.startswith("x-")
-    )
-    if unsupported:
-        key = unsupported[0]
-        raise _UnsupportedOperation(
-            "unsupported_schema_keyword",
-            f"Schema keyword '{key}' is outside the supported subset.",
-            _child(pointer, key),
-        )
-    if "nullable" in raw and not version.startswith("3.0."):
-        raise _UnsupportedOperation(
-            "unsupported_schema_keyword", "nullable is interpreted only for OpenAPI 3.0.",
-            _child(pointer, "nullable")
-        )
+    if (keyword_issue := _keyword_issue(raw, version, pointer)) is not None:
+        raise keyword_issue
     for key in ("nullable", "readOnly", "writeOnly", "uniqueItems"):
         if key in raw and not isinstance(raw[key], bool):
             raise _UnsupportedOperation(
@@ -5124,6 +5433,15 @@ def _check_schema(
         if key == "multipleOf" and key in raw and value <= 0:
             raise _UnsupportedOperation(
                 "unsupported_schema_form", "Schema multipleOf must be positive.", _child(pointer, key)
+            )
+    for key in ("minimum", "maximum", "multipleOf", "exclusiveMinimum", "exclusiveMaximum"):
+        value = raw.get(key)
+        if isinstance(value, int) and not isinstance(value, bool) and abs(value) >= _INTEGER_LIMIT:
+            raise _UnsupportedOperation(
+                "numeric_value_too_large",
+                f"Schema {key} has more than {_MAX_INTEGER_DIGITS} digits, which is above the "
+                "supported size of a numeric keyword.",
+                _child(pointer, key),
             )
     for key in ("minLength", "maxLength", "minItems", "maxItems"):
         if key in raw and not _bounded_int(raw[key]):
@@ -5753,12 +6071,12 @@ def _fallback_values(schema: dict[str, Any], version: str, pointer: str, directi
                 and not isinstance(multiple, bool)
                 and multiple > 0
                 and _is_finite_number(multiple)
+                and (multiple_decimal := _as_decimal(multiple)) is not None
             ):
                 # Integer multiples of a reduced decimal p/q lie on the p-step
                 # lattice. Include lattice points around each bound so the
                 # fallback can find a valid value even when p itself is far
                 # from the constrained interval.
-                multiple_decimal = Decimal(str(multiple))
                 numerator, _ = multiple_decimal.as_integer_ratio()
                 lattice_step = Decimal(abs(numerator))
                 candidates.extend((int(lattice_step), -int(lattice_step)))
@@ -5887,6 +6205,13 @@ def _equal(left: Any, right: Any) -> bool:
     if isinstance(left, dict):
         return left.keys() == right.keys() and all(_equal(left[key], right[key]) for key in left)
     return left == right
+
+
+def _integer_text(value: int) -> str:
+    """Text of an integer for a message, without exceeding CPython's conversion limit."""
+    if abs(value) >= _INTEGER_LIMIT:
+        return f"a number with more than {_MAX_INTEGER_DIGITS} digits"
+    return str(value)
 
 
 def _bounded_int(value: Any) -> bool:

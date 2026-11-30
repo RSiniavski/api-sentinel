@@ -611,3 +611,68 @@ def test_normalization_result_and_parameter_override_diagnostic() -> None:
     assert restored.diagnostics[0].original_source_scope == "path"
     assert restored.diagnostics[0].overriding_source_scope == "operation"
     assert restored.diagnostics[0].original_reference_uri == "#/components/parameters/ItemId"
+
+
+def nested_schema_source(depth: int) -> dict[str, object]:
+    schema: dict[str, object] = {"type": "string"}
+    for _ in range(depth):
+        schema = {"type": "object", "properties": {"c": schema}}
+    return schema
+
+
+def test_schema_accepts_plain_json_nested_beyond_the_pydantic_recursion_guard() -> None:
+    source = nested_schema_source(200)
+
+    schema = Schema(raw=source)
+
+    assert schema.raw == source
+    assert schema.raw is not source  # detached copy
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        1,
+        "text",
+        [],
+        None,
+        {1: "key"},
+        {"a": object()},
+        {"a": (1, 2)},
+        {"a": {"b": {1, 2}}},
+        {"a": float, "b": 1},
+    ],
+)
+def test_schema_still_rejects_values_that_are_not_json_schema_sources(raw: object) -> None:
+    with pytest.raises(ValidationError):
+        Schema(raw=raw)  # type: ignore[arg-type]
+
+
+def test_schema_rejects_an_invalid_value_below_the_old_recursion_guard() -> None:
+    source = nested_schema_source(200)
+    leaf = source
+    while "properties" in leaf:
+        parent, leaf = leaf, leaf["properties"]["c"]  # type: ignore[index]
+    parent["properties"]["c"] = {"type": "string", "default": object()}  # type: ignore[index]
+
+    with pytest.raises(ValidationError):
+        Schema(raw=source)
+
+
+def test_schema_keeps_shared_and_cyclic_containers_on_the_full_validation_path() -> None:
+    shared = ["x"]
+
+    assert Schema(raw={"a": shared, "b": shared}).raw == {"a": ["x"], "b": ["x"]}
+
+    cyclic: dict[str, object] = {}
+    cyclic["self"] = cyclic
+    with pytest.raises((ValidationError, RecursionError)):
+        Schema(raw=cyclic)  # type: ignore[arg-type]
+
+
+def test_schema_accepts_boolean_sources_and_exact_scalars() -> None:
+    assert Schema(raw=True).raw is True
+    raw = {"a": None, "b": False, "c": 1, "d": 1.5, "e": "s", "f": [None, True, 2, 2.5, "t", {}]}
+    parsed = Schema(raw=raw).raw
+    assert parsed == raw
+    assert type(parsed["b"]) is bool and type(parsed["c"]) is int  # type: ignore[index]

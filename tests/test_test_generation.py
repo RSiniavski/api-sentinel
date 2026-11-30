@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from fractions import Fraction
 
 import pytest
 from pydantic import Field, ValidationError
@@ -2237,8 +2238,15 @@ def test_positive_integer_fractional_multiple_of_reports_no_value_when_bounds_ex
     suite = generate_test_suite(make_result(endpoint))
 
     assert suite.cases == ()
-    assert len(suite.diagnostics) == 1
-    assert suite.diagnostics[0].code == "no_positive_schema_value"
+    # The multiples of 1.5 that are integers are the multiples of 3: none lies in [10, 11].
+    assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
+        (
+            "contradictory_schema_constraints",
+            "/paths/~1integer-positive-no-multiple/post/requestBody/content"
+            "/application~1json/schema/multipleOf",
+        )
+    ]
+    assert "No integer that is a multiple of 1.5" in suite.diagnostics[0].message
 
 
 @pytest.mark.parametrize(
@@ -3108,7 +3116,14 @@ def test_contradictory_string_length_interval_has_no_positive_or_negative_case()
     suite = generate_test_suite(make_result(endpoint))
 
     assert suite.cases == ()
-    assert suite.diagnostics[0].code == "no_positive_schema_value"
+    assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
+        (
+            "contradictory_schema_constraints",
+            "/paths/~1string-length-impossible/post/requestBody/content"
+            "/application~1json/schema/properties/text/maxLength",
+        )
+    ]
+    assert "minLength (5) is greater than maxLength (3)" in suite.diagnostics[0].message
 
 
 def make_result_with_parameters(
@@ -7326,7 +7341,9 @@ def test_openapi_30_exclusive_bound_at_the_format_edge() -> None:
 
     assert format_value(schema, "3.0.3") == 0
     suite = format_suite({**schema, "minimum": 2147483647, "exclusiveMinimum": True}, "3.0.3")
-    assert [item.code for item in suite.diagnostics] == ["no_positive_schema_value"]
+    # Both bounds are exclusive and equal, so no number satisfies them, whatever the format.
+    assert [item.code for item in suite.diagnostics] == ["contradictory_schema_constraints"]
+    assert "no number satisfies both" in suite.diagnostics[0].message
 
 
 def numeric_negatives(suite: GeneratedTestSuite) -> dict[str, object]:
@@ -7995,20 +8012,28 @@ def test_unique_arrays_with_too_few_distinct_candidates_report_one_diagnostic(
 
 
 def test_unique_arrays_above_the_collection_limit_are_not_generated() -> None:
-    for minimum in (100, 101):
-        suite = unique_suite({"type": "integer"}, minimum)
+    # 100 items fit the generator but one integer schema has no 100 known distinct values;
+    # 101 items are above the generator's own limit, which is reported as such.
+    suite = unique_suite({"type": "integer"}, 100)
+    assert suite.cases == ()
+    assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
+        ("no_positive_schema_value", tags_schema_pointer())
+    ]
 
-        assert suite.cases == ()
-        assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
-            ("no_positive_schema_value", tags_schema_pointer())
-        ]
+    suite = unique_suite({"type": "integer"}, 101)
+    assert suite.cases == ()
+    assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
+        ("schema_generation_limit_exceeded", tags_schema_pointer("minItems"))
+    ]
 
 
 def test_unique_arrays_with_max_items_below_min_items_are_not_generated() -> None:
     suite = unique_suite({"type": "integer"}, 3, maxItems=2)
 
     assert suite.cases == ()
-    assert codes(suite) == ["no_positive_schema_value"]
+    assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
+        ("contradictory_schema_constraints", tags_schema_pointer("maxItems"))
+    ]
 
 
 def test_unique_arrays_with_unsupported_item_keywords_keep_their_diagnostic() -> None:
@@ -9277,7 +9302,8 @@ def test_all_candidates_invalid_without_an_unusable_example_keeps_the_schema_dia
     )
 
     assert suite.cases == ()
-    assert [item.code for item in suite.diagnostics] == ["no_positive_schema_value"]
+    assert [item.code for item in suite.diagnostics] == ["contradictory_schema_constraints"]
+    assert "minLength (5) is greater than maxLength (2)" in suite.diagnostics[0].message
 
 
 @pytest.mark.parametrize("kind", KINDS)
@@ -20133,3 +20159,991 @@ def test_a_media_type_without_a_schema_is_selected_like_before() -> None:
 
     assert body_labels(suite) == {CHARSET_JSON}
     assert diagnostic_summary(suite) == [(IGNORED_CODE, ignored_pointer("application/xml"))]
+
+
+# --- Phase 4, Step 1/8: schema safety and diagnostics -------------------------------------
+
+SAFETY_BODY = "/paths/~1items/post/requestBody/content/application~1json/schema"
+
+
+def safety_suite(
+    schema: object,
+    *,
+    version: str = "3.1.1",
+    schemas: dict[str, object] | None = None,
+    required: bool = True,
+) -> GeneratedTestSuite:
+    """Generate a suite for one POST body whose schema is `schema`."""
+    components = (
+        Components(schemas={name: Schema(raw=raw) for name, raw in schemas.items()})  # type: ignore[arg-type]
+        if schemas
+        else None
+    )
+    endpoint = make_endpoint(
+        "/items",
+        "post",
+        request_body=RequestBody(
+            required=required,
+            content={"application/json": MediaType(schema=Schema(raw=schema))},  # type: ignore[arg-type]
+        ),
+        responses=BAD_REQUEST,
+    )
+    return generate_test_suite(make_result(endpoint, version=version, components=components))
+
+
+def property_suite(prop: object, *, required: bool = True, **options: object) -> GeneratedTestSuite:
+    """A body with one property `a`, required or optional."""
+    body = {"type": "object", "required": ["a"] if required else [], "properties": {"a": prop}}
+    return safety_suite(body, **options)  # type: ignore[arg-type]
+
+
+def diagnostic_pairs(suite: GeneratedTestSuite) -> list[tuple[str, str | None]]:
+    return [
+        (item.code, item.source_pointer)
+        for item in suite.diagnostics
+        if item.code != "negative_response_contract_unavailable"
+    ]
+
+
+# Extreme numeric values passed straight to the generator models ------------------------
+
+HUGE_INTEGER = 10**5000  # more than CPython's 4,300-digit text conversion limit
+LARGEST_ALLOWED = 10**4300 - 1  # 4,300 digits: the largest accepted numeric keyword
+
+
+OVERSIZED_KEYWORDS = [
+    (version, keyword, sign)
+    for version in ("3.0.3", "3.1.1")
+    for keyword in ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf")
+    for sign in (1, -1)
+    # OpenAPI 3.0 exclusive bounds are booleans; multipleOf must be positive.
+    if not (version == "3.0.3" and keyword.startswith("exclusive"))
+    and not (keyword == "multipleOf" and sign < 0)
+]
+
+
+@pytest.mark.parametrize("kind", ["integer", "number"])
+@pytest.mark.parametrize(("version", "keyword", "sign"), OVERSIZED_KEYWORDS)
+def test_a_numeric_keyword_above_the_digit_limit_is_diagnosed_not_raised(
+    kind: str, version: str, keyword: str, sign: int
+) -> None:
+    suite = property_suite({"type": kind, keyword: sign * HUGE_INTEGER}, version=version)
+
+    assert suite.cases == ()
+    assert diagnostic_pairs(suite) == [
+        ("numeric_value_too_large", f"{SAFETY_BODY}/properties/a/{keyword}")
+    ]
+    assert "more than 4300 digits" in suite.diagnostics[0].message
+
+
+def test_an_optional_numeric_keyword_above_the_digit_limit_does_not_raise() -> None:
+    suite = property_suite(
+        {"type": "integer", "minimum": HUGE_INTEGER, "maximum": HUGE_INTEGER + 5}, required=False
+    )
+
+    assert [case.category for case in suite.cases] == ["positive", "negative"]
+    assert all("Traceback" not in item.message for item in suite.diagnostics)
+
+
+def test_the_largest_accepted_integer_bound_is_generated_exactly() -> None:
+    suite = property_suite({"type": "integer", "minimum": LARGEST_ALLOWED})
+
+    assert suite.cases[0].request_body.value == {"a": LARGEST_ALLOWED}  # type: ignore[union-attr]
+    assert not any(item.code == "numeric_value_too_large" for item in suite.diagnostics)
+
+
+def test_a_bound_one_above_the_largest_accepted_integer_is_diagnosed() -> None:
+    suite = property_suite({"type": "integer", "minimum": 10**4300})
+
+    assert suite.cases == ()
+    assert diagnostic_pairs(suite) == [
+        ("numeric_value_too_large", f"{SAFETY_BODY}/properties/a/minimum")
+    ]
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "integer", "minimum": LARGEST_ALLOWED, "maximum": LARGEST_ALLOWED},
+        {"type": "integer", "maximum": -LARGEST_ALLOWED},
+        {"type": "integer", "exclusiveMinimum": LARGEST_ALLOWED - 2, "maximum": LARGEST_ALLOWED},
+        {"type": "number", "minimum": LARGEST_ALLOWED, "maximum": LARGEST_ALLOWED},
+        {"type": "integer", "minimum": LARGEST_ALLOWED, "multipleOf": LARGEST_ALLOWED},
+    ],
+)
+def test_bounds_at_the_digit_limit_keep_exact_arithmetic(schema: dict[str, object]) -> None:
+    # minimum - 1 and minimum + 1 cross the digit limit when the bound sits on it; the
+    # arithmetic stays exact and nothing is converted to text or to a float.
+    suite = property_suite(schema)
+
+    value = suite.cases[0].request_body.value["a"]  # type: ignore[index, union-attr]
+    assert suite.cases[0].category == "positive"
+    assert isinstance(value, int)
+    assert Fraction(value) >= Fraction(schema.get("minimum", schema.get("exclusiveMinimum", value - 1)))  # type: ignore[arg-type]
+    if "maximum" in schema:
+        assert value <= schema["maximum"]  # type: ignore[operator]
+    if "multipleOf" in schema:
+        assert value % schema["multipleOf"] == 0  # type: ignore[operator]
+
+
+def test_a_value_that_would_need_more_digits_than_the_limit_is_not_generated() -> None:
+    # The next multiple of 7 above 10**4300 - 1 has 4,301 digits.
+    suite = property_suite({"type": "integer", "minimum": LARGEST_ALLOWED, "multipleOf": 7})
+
+    assert suite.cases == ()
+    assert [item.code for item in suite.diagnostics] == ["no_positive_schema_value"]
+
+
+def test_numeric_helpers_are_exact_for_integers_beyond_the_digit_limit() -> None:
+    from decimal import Decimal
+
+    assert generator_module._as_decimal(HUGE_INTEGER) == Decimal(HUGE_INTEGER)
+    assert generator_module._as_decimal(-HUGE_INTEGER) == Decimal(-HUGE_INTEGER)
+    assert generator_module._as_decimal(True) is None
+    assert generator_module._as_decimal(0.1) == Decimal("0.1")  # a float keeps its shortest text
+    product = generator_module._decimal_product(HUGE_INTEGER + 1, Decimal("3"))
+    assert product == Decimal(3 * (HUGE_INTEGER + 1))
+    assert generator_module._integer_text(HUGE_INTEGER) == "a number with more than 4300 digits"
+    assert generator_module._integer_text(-LARGEST_ALLOWED) == str(-LARGEST_ALLOWED)
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_an_item_count_above_the_digit_limit_is_reported_without_raising(required: bool) -> None:
+    suite = property_suite(
+        {"type": "array", "items": {"type": "string"}, "minItems": HUGE_INTEGER}, required=required
+    )
+
+    codes_found = {item.code for item in suite.diagnostics}
+    assert codes_found & {"schema_generation_limit_exceeded", "array_bound_no_safe_candidate"}
+    for item in suite.diagnostics:
+        assert len(item.message) < 400
+
+
+# Unsupported schemas in locations the baseline leaves out ------------------------------
+
+OMITTED_CASES = [
+    ("allOf", [{"type": "string"}]),
+    ("oneOf", [{"type": "string"}, {"type": "integer"}]),
+    ("anyOf", [{"type": "string"}]),
+    ("not", {"type": "string"}),
+]
+
+
+def case_signature(suite: GeneratedTestSuite) -> list[tuple[str, str, str | None, object]]:
+    return [
+        (
+            case.case_id,
+            case.category,
+            case.violated_constraint,
+            case.request_body.value if case.request_body is not None else None,
+        )
+        for case in suite.cases
+    ]
+
+
+@pytest.mark.parametrize(("keyword", "value"), OMITTED_CASES)
+def test_composition_in_an_optional_property_is_diagnosed_at_its_pointer(
+    keyword: str, value: object
+) -> None:
+    suite = safety_suite({"type": "object", "properties": {"o": {keyword: value}}})
+    without = safety_suite({"type": "object", "properties": {}})
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", f"{SAFETY_BODY}/properties/o/{keyword}")
+    ]
+    assert "no test case covers it" in suite.diagnostics[0].message
+    # The baseline and every other case are exactly those of a schema without the property.
+    assert case_signature(suite) == case_signature(without)
+    assert [item.endpoint_path for item in suite.diagnostics] == ["/items"]
+
+
+def test_contains_in_an_optional_property_is_diagnosed_as_an_unsupported_keyword() -> None:
+    suite = safety_suite(
+        {"type": "object", "properties": {"o": {"type": "array", "contains": {"type": "string"}}}}
+    )
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_keyword", f"{SAFETY_BODY}/properties/o/contains")
+    ]
+    assert "'contains'" in suite.diagnostics[0].message
+
+
+@pytest.mark.parametrize("min_items", [None, 0])
+@pytest.mark.parametrize(("keyword", "value"), OMITTED_CASES)
+def test_composition_in_items_of_an_array_that_needs_no_item_is_diagnosed(
+    min_items: int | None, keyword: str, value: object
+) -> None:
+    array: dict[str, object] = {"type": "array", "items": {keyword: value}}
+    if min_items is not None:
+        array["minItems"] = min_items
+
+    suite = property_suite(array)
+
+    assert [case.category for case in suite.cases][:1] == ["positive"]
+    assert suite.cases[0].request_body.value == {"a": []}  # type: ignore[union-attr]
+    # An explicit minItems of 0 also draws the existing array_bound_no_safe_candidate
+    # note at minItems; the unsupported keyword is reported once, at the item schema.
+    pairs = diagnostic_pairs(suite)
+    expected = ("unsupported_schema_composition", f"{SAFETY_BODY}/properties/a/items/{keyword}")
+    assert pairs.count(expected) == 1
+    assert [pair for pair in pairs if pair[0].startswith("unsupported_")] == [expected]
+
+
+def test_contains_in_items_with_min_items_zero_is_diagnosed() -> None:
+    suite = property_suite({"type": "array", "minItems": 0, "items": {"contains": {}}})
+
+    assert [pair for pair in diagnostic_pairs(suite) if pair[0].startswith("unsupported_")] == [
+        ("unsupported_schema_keyword", f"{SAFETY_BODY}/properties/a/items/contains")
+    ]
+
+
+def test_items_of_an_array_that_requires_an_item_keep_the_existing_diagnostic_only() -> None:
+    suite = property_suite({"type": "array", "minItems": 1, "items": {"oneOf": [{}]}})
+
+    assert suite.cases == ()
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", f"{SAFETY_BODY}/properties/a/items/oneOf")
+    ]
+
+
+def test_a_nested_optional_location_reports_its_own_pointer() -> None:
+    suite = safety_suite(
+        {
+            "type": "object",
+            "required": ["outer"],
+            "properties": {
+                "outer": {
+                    "type": "object",
+                    "properties": {"deep": {"type": "array", "items": {"contains": {}}}},
+                }
+            },
+        }
+    )
+
+    assert diagnostic_pairs(suite) == [
+        (
+            "unsupported_schema_keyword",
+            f"{SAFETY_BODY}/properties/outer/properties/deep/items/contains",
+        )
+    ]
+
+
+def test_the_additional_properties_schema_is_checked_too() -> None:
+    suite = safety_suite({"type": "object", "additionalProperties": {"anyOf": [{}]}})
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", f"{SAFETY_BODY}/additionalProperties/anyOf")
+    ]
+
+
+def test_an_unsupported_optional_schema_reached_through_a_reference_is_reported_at_the_target() -> None:
+    suite = safety_suite(
+        {"type": "object", "properties": {"o": {"$ref": "#/components/schemas/Shape"}}},
+        schemas={"Shape": {"type": "object", "oneOf": [{}]}},
+    )
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", "/components/schemas/Shape/oneOf")
+    ]
+
+
+def test_a_shared_unsupported_schema_is_reported_once() -> None:
+    shape = {"$ref": "#/components/schemas/Shape"}
+    suite = safety_suite(
+        {
+            "type": "object",
+            "properties": {"a": shape, "b": shape, "c": {"type": "array", "items": shape}},
+        },
+        schemas={"Shape": {"type": "string", "not": {}}},
+    )
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", "/components/schemas/Shape/not")
+    ]
+
+
+def test_a_recursive_optional_schema_stays_silent_and_finishes() -> None:
+    suite = safety_suite(
+        {"$ref": "#/components/schemas/Node"},
+        schemas={
+            "Node": {
+                "type": "object",
+                "properties": {
+                    "next": {"$ref": "#/components/schemas/Node"},
+                    "all": {"type": "array", "items": {"$ref": "#/components/schemas/Node"}},
+                },
+            }
+        },
+    )
+
+    assert diagnostic_pairs(suite) == []
+    assert suite.cases[0].request_body.value == {}  # type: ignore[union-attr]
+
+
+def test_a_recursive_optional_schema_with_an_unsupported_keyword_is_reported_once() -> None:
+    suite = safety_suite(
+        {"$ref": "#/components/schemas/Node"},
+        schemas={
+            "Node": {
+                "type": "object",
+                "properties": {"next": {"$ref": "#/components/schemas/Node"}, "x": {"not": {}}},
+            }
+        },
+    )
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", "/components/schemas/Node/properties/x/not")
+    ]
+
+
+def test_a_read_only_optional_property_is_not_checked_in_a_request() -> None:
+    suite = safety_suite(
+        {"type": "object", "properties": {"id": {"readOnly": True, "oneOf": [{}]}}}
+    )
+
+    assert diagnostic_pairs(suite) == []
+
+
+def test_a_location_a_negative_step_already_reported_is_not_reported_again() -> None:
+    # The array step also reports the unsupported `not` of this optional array
+    # (array_bound_unsupported_schema); the omitted-schema pass must add no second
+    # unsupported_schema_composition for the same pointer.
+    suite = property_suite(
+        {"type": "array", "minItems": 2, "items": {"type": "integer"}, "not": {}}, required=False
+    )
+
+    pairs = diagnostic_pairs(suite)
+    assert pairs.count(("unsupported_schema_composition", f"{SAFETY_BODY}/properties/a/not")) == 1
+
+
+def test_omitted_schema_diagnostics_follow_the_other_diagnostics_in_a_stable_order() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"b": {"not": {}}, "a": {"allOf": [{}]}},
+    }
+
+    first = safety_suite(schema)
+    second = safety_suite(schema)
+
+    assert diagnostic_pairs(first) == diagnostic_pairs(second)
+    assert [pointer for _, pointer in diagnostic_pairs(first)] == [
+        f"{SAFETY_BODY}/properties/a/allOf",
+        f"{SAFETY_BODY}/properties/b/not",
+    ]
+
+
+def omitted_pairs(suite: GeneratedTestSuite) -> list[tuple[str | None, str, str | None]]:
+    """(endpoint path, code, pointer) of every diagnostic that is not a contract note."""
+    return [
+        (item.endpoint_path, item.code, item.source_pointer)
+        for item in suite.diagnostics
+        if item.code != "negative_response_contract_unavailable"
+    ]
+
+
+def test_each_endpoint_receives_only_its_own_omitted_schema_diagnostics() -> None:
+    first = post_endpoint(
+        {"type": "object", "properties": {"x": {"allOf": [{}]}}}, path="/first"
+    )
+    second = post_endpoint(
+        {"type": "object", "properties": {"y": {"not": {}}}}, path="/second"
+    )
+    base = "/paths/~1{}/post/requestBody/content/application~1json/schema/properties"
+
+    suite = generate_test_suite(make_result(first, second))
+
+    assert omitted_pairs(suite) == [
+        ("/first", "unsupported_schema_composition", f"{base.format('first')}/x/allOf"),
+        ("/second", "unsupported_schema_composition", f"{base.format('second')}/y/not"),
+    ]
+
+
+def test_an_endpoint_without_unsupported_optional_schemas_gets_none_from_its_neighbours() -> None:
+    clean = post_endpoint({"type": "object", "properties": {"x": {"type": "string"}}}, "/clean")
+    dirty = post_endpoint({"type": "object", "properties": {"y": {"not": {}}}}, "/dirty")
+
+    for endpoints in ((clean, dirty), (dirty, clean)):
+        suite = generate_test_suite(make_result(*endpoints))
+
+        assert [path for path, _, _ in omitted_pairs(suite)] == ["/dirty"]
+
+
+def test_endpoints_with_the_same_unsupported_pointer_are_each_reported_once() -> None:
+    # Both bodies reach the same component schema, so the pointer is identical;
+    # only the endpoint path tells the two diagnostics apart.
+    shared = {"type": "string", "not": {}}
+    body = {"type": "object", "properties": {"v": {"$ref": "#/components/schemas/Shared"}}}
+    suite = generate_test_suite(
+        make_result_with_endpoints(
+            (post_endpoint(body, "/one"), post_endpoint(body, "/two")), {"Shared": shared}
+        )
+    )
+
+    assert omitted_pairs(suite) == [
+        ("/one", "unsupported_schema_composition", "/components/schemas/Shared/not"),
+        ("/two", "unsupported_schema_composition", "/components/schemas/Shared/not"),
+    ]
+
+
+def test_the_same_endpoint_path_diagnostics_are_not_duplicated_across_methods() -> None:
+    body = {"type": "object", "properties": {"v": {"not": {}}}}
+    post = post_endpoint(body, "/items")
+    put = make_endpoint(
+        "/items", "put", request_body=body_with_schema(body), responses=BAD_REQUEST
+    )
+
+    suite = generate_test_suite(make_result(post, put))
+
+    methods = [
+        item.endpoint_method for item in suite.diagnostics if item.code == "unsupported_schema_composition"
+    ]
+    assert methods == ["post", "put"]
+
+
+def test_omitted_schema_diagnostics_come_after_every_negative_step_diagnostic() -> None:
+    # `arr` makes the array step report array_bound_no_safe_candidate; the optional
+    # property `b` is reported only by the omitted-schema pass, which must run after
+    # all negative steps and not after the first one (the array step is one of the last).
+    suite = safety_suite(
+        {
+            "type": "object",
+            "required": ["arr"],
+            "properties": {
+                "arr": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "uniqueItems": True,
+                    "minItems": 1,
+                    "maxItems": 3,
+                },
+                "b": {"not": {}},
+            },
+        }
+    )
+
+    assert diagnostic_pairs(suite) == [
+        ("array_bound_no_safe_candidate", f"{SAFETY_BODY}/properties/arr/maxItems"),
+        ("unsupported_schema_composition", f"{SAFETY_BODY}/properties/b/not"),
+    ]
+
+
+def test_the_omitted_schema_pass_does_not_charge_reference_expansions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Nothing but the omitted-schema pass visits an additionalProperties schema, so a
+    # budget of one expansion would be exceeded by its three reference hops if it charged.
+    schemas = {
+        "A": {"$ref": "#/components/schemas/B"},
+        "B": {"$ref": "#/components/schemas/C"},
+        "C": {"type": "string", "not": {}},
+    }
+    monkeypatch.setattr(generator_module, "_MAX_ENDPOINT_EXPANSIONS", 1)
+
+    suite = safety_suite(
+        {"type": "object", "additionalProperties": {"$ref": "#/components/schemas/A"}},
+        schemas=schemas,
+    )
+
+    assert diagnostic_pairs(suite) == [("unsupported_schema_composition", "/components/schemas/C/not")]
+
+
+SCAN_INCOMPLETE = "omitted_schema_scan_incomplete"
+
+
+def alias_chain(length: int, tail: object) -> dict[str, object]:
+    """Components A0 -> A1 -> ... -> A{length}; the last one is `tail`."""
+    schemas: dict[str, object] = {
+        f"A{index}": {"$ref": f"#/components/schemas/A{index + 1}"} for index in range(length)
+    }
+    schemas[f"A{length}"] = tail
+    return schemas
+
+
+def optional_references(count: int, target: str = "A0") -> dict[str, object]:
+    return {
+        "type": "object",
+        "properties": {
+            f"p{index:02d}": {"$ref": f"#/components/schemas/{target}"} for index in range(count)
+        },
+    }
+
+
+@pytest.fixture
+def scan_steps(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count the reference steps taken by the omitted-schema scan only."""
+    original = generator_module._follow_schema_reference
+    steps = [0]
+
+    def spy(raw: object, pointer: str, *, charge: bool = True, on_hop: object = None) -> object:
+        if on_hop is None:
+            return original(raw, pointer, charge=charge)
+
+        def counted() -> None:
+            on_hop()  # type: ignore[operator]
+            steps[0] += 1  # counted only when the step was accepted
+
+        return original(raw, pointer, charge=charge, on_hop=counted)
+
+    monkeypatch.setattr(generator_module, "_follow_schema_reference", spy)
+    return steps
+
+
+def test_a_long_alias_chain_is_scanned_and_reported_once(scan_steps: list[int]) -> None:
+    suite = safety_suite(
+        optional_references(1), schemas=alias_chain(200, {"type": "string", "not": {}})
+    )
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", "/components/schemas/A200/not")
+    ]
+    assert scan_steps[0] == 201  # one step per alias, no more
+
+
+def test_many_optional_properties_share_one_resolution_of_the_same_chain(
+    scan_steps: list[int],
+) -> None:
+    suite = safety_suite(
+        optional_references(5), schemas=alias_chain(40, {"type": "string", "not": {}})
+    )
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", "/components/schemas/A40/not")
+    ]
+    assert scan_steps[0] == 41  # not 5 * 41
+
+
+def test_different_chains_cost_only_their_own_steps(scan_steps: list[int]) -> None:
+    schemas = {
+        **{f"X{i}": {"$ref": f"#/components/schemas/X{i + 1}"} for i in range(9)},
+        "X9": {"type": "string"},
+        **{f"Y{i}": {"$ref": f"#/components/schemas/Y{i + 1}"} for i in range(9)},
+        "Y9": {"type": "string"},
+    }
+    body = {
+        "type": "object",
+        "properties": {
+            "a": {"$ref": "#/components/schemas/X0"},
+            "b": {"$ref": "#/components/schemas/Y0"},
+            "c": {"$ref": "#/components/schemas/X0"},
+        },
+    }
+
+    safety_suite(body, schemas=schemas)
+
+    assert scan_steps[0] == 20
+
+
+def scan_codes(suite: GeneratedTestSuite) -> list[str]:
+    """Codes that only the omitted-schema scan can add for these reference-only schemas."""
+    return [
+        item.code
+        for item in suite.diagnostics
+        if item.code in ("unsupported_schema_composition", SCAN_INCOMPLETE)
+    ]
+
+
+def test_a_cyclic_alias_chain_is_safe_and_bounded(scan_steps: list[int]) -> None:
+    schemas = {
+        "A0": {"$ref": "#/components/schemas/A1"},
+        "A1": {"$ref": "#/components/schemas/A0"},
+    }
+
+    suite = safety_suite(optional_references(30), schemas=schemas)
+
+    assert scan_codes(suite) == []
+    assert scan_steps[0] == 2  # the cycle is found on the third step, once for all 30
+
+
+def test_a_missing_reference_target_is_safe_and_resolved_once(scan_steps: list[int]) -> None:
+    suite = safety_suite(
+        optional_references(30), schemas={"A0": {"$ref": "#/components/schemas/Gone"}}
+    )
+
+    assert scan_codes(suite) == []
+    assert scan_steps[0] == 1  # A0 is found once; the missing target adds no step
+
+
+def test_scan_limit_stops_the_scan_and_reports_it(
+    monkeypatch: pytest.MonkeyPatch, scan_steps: list[int]
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 5)
+
+    suite = safety_suite(
+        optional_references(3), schemas=alias_chain(10, {"type": "string", "not": {}})
+    )
+
+    assert diagnostic_pairs(suite) == [(SCAN_INCOMPLETE, SAFETY_BODY)]
+    message = next(item.message for item in suite.diagnostics if item.code == SCAN_INCOMPLETE)
+    assert "5 resolved schema references" in message
+    assert scan_steps[0] == 5  # exactly the limit; the sixth target is refused
+    # The tail of the chain lies beyond the limit, so its keyword was never reached.
+    assert all(item.code != "unsupported_schema_composition" for item in suite.diagnostics)
+
+
+def test_issues_found_before_the_scan_limit_are_kept_and_the_notice_comes_last(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 2)
+    schemas = {
+        "Bad": {"type": "string", "not": {}},
+        **alias_chain(5, {"type": "string"}),
+    }
+    body = {
+        "type": "object",
+        "properties": {
+            "a": {"$ref": "#/components/schemas/Bad"},
+            "b": {"$ref": "#/components/schemas/A0"},
+        },
+    }
+
+    suite = safety_suite(body, schemas=schemas)
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", "/components/schemas/Bad/not"),
+        (SCAN_INCOMPLETE, SAFETY_BODY),
+    ]
+
+
+def test_a_scan_with_exactly_the_limit_of_references_reports_no_notice(
+    monkeypatch: pytest.MonkeyPatch, scan_steps: list[int]
+) -> None:
+    # The chain A0 .. A10 holds 11 reference targets.
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 11)
+
+    suite = safety_suite(
+        optional_references(3), schemas=alias_chain(10, {"type": "string", "not": {}})
+    )
+
+    assert [code for code, _ in diagnostic_pairs(suite)] == ["unsupported_schema_composition"]
+    assert scan_steps[0] == 11
+
+
+def test_one_reference_beyond_the_limit_is_refused_and_reported(
+    monkeypatch: pytest.MonkeyPatch, scan_steps: list[int]
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 10)
+
+    suite = safety_suite(
+        optional_references(3), schemas=alias_chain(10, {"type": "string", "not": {}})
+    )
+
+    assert diagnostic_pairs(suite) == [(SCAN_INCOMPLETE, SAFETY_BODY)]
+    assert scan_steps[0] == 10  # the 11th target (A10) was refused, not processed
+
+
+def test_a_missing_target_after_the_limit_is_still_just_missing(
+    monkeypatch: pytest.MonkeyPatch, scan_steps: list[int]
+) -> None:
+    # A0 uses the only allowed step; its target is missing, which is not a resolved
+    # reference, so the scan completes without a notice.
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 1)
+
+    suite = safety_suite(
+        optional_references(3), schemas={"A0": {"$ref": "#/components/schemas/Gone"}}
+    )
+
+    assert SCAN_INCOMPLETE not in [item.code for item in suite.diagnostics]
+    assert scan_steps[0] == 1
+
+
+def test_a_cycle_within_the_limit_is_not_reported_as_incomplete(
+    monkeypatch: pytest.MonkeyPatch, scan_steps: list[int]
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 2)
+    schemas = {
+        "A0": {"$ref": "#/components/schemas/A1"},
+        "A1": {"$ref": "#/components/schemas/A0"},
+    }
+
+    suite = safety_suite(optional_references(5), schemas=schemas)
+
+    assert SCAN_INCOMPLETE not in [item.code for item in suite.diagnostics]
+    assert scan_steps[0] == 2
+
+
+def test_the_scan_limit_is_per_endpoint_and_does_not_leak(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 5)
+    schemas = alias_chain(10, {"type": "string", "not": {}})
+    small = {"type": "object", "properties": {"q": {"type": "string", "not": {}}}}
+    suite = generate_test_suite(
+        make_result_with_endpoints(
+            (
+                post_endpoint(optional_references(2), "/long"),
+                post_endpoint(small, "/small"),
+                post_endpoint(optional_references(2), "/long-again"),
+            ),
+            schemas,
+        )
+    )
+
+    assert [(item.endpoint_path, item.code) for item in suite.diagnostics] == [
+        ("/long", SCAN_INCOMPLETE),
+        ("/small", "unsupported_schema_composition"),
+        ("/long-again", SCAN_INCOMPLETE),
+    ]
+
+
+def test_the_scan_never_changes_cases_or_the_expansion_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schemas = alias_chain(40, {"type": "string", "not": {}})
+    charged = [0]
+    original = generator_module._charge_expansion
+
+    def counting(pointer: str, uri: str) -> None:
+        charged[0] += 1
+        original(pointer, uri)
+
+    monkeypatch.setattr(generator_module, "_charge_expansion", counting)
+    with_scan = safety_suite(optional_references(5), schemas=schemas)
+    charged_with = charged[0]
+    charged[0] = 0
+    monkeypatch.setattr(generator_module, "_omitted_schema_issues", lambda *args: ([], False))
+    without_scan = safety_suite(optional_references(5), schemas=schemas)
+
+    assert charged_with == charged[0] > 0
+    assert case_signature(with_scan) == case_signature(without_scan)
+    assert diagnostic_pairs(with_scan) == [
+        *diagnostic_pairs(without_scan),
+        ("unsupported_schema_composition", "/components/schemas/A40/not"),
+    ]
+
+
+def test_scan_limit_diagnostics_are_deterministic(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_OMITTED_SCAN_REFERENCE_STEPS", 7)
+    schemas = alias_chain(12, {"type": "string", "not": {}})
+
+    runs = [
+        safety_suite(optional_references(5), schemas=schemas).model_dump_json() for _ in range(3)
+    ]
+
+    assert runs[0] == runs[1] == runs[2]
+
+
+def test_the_omitted_schema_pass_adds_nothing_a_negative_step_already_reported(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The numeric steps report this optional property's unsupported keyword themselves.
+    schema = {"type": "integer", "minimum": 1, "maximum": 9, "oneOf": [{}]}
+    with_pass = diagnostic_pairs(property_suite(schema, required=False))
+    monkeypatch.setattr(generator_module, "_omitted_schema_issues", lambda *args: ([], False))
+    without_pass = diagnostic_pairs(property_suite(schema, required=False))
+
+    pointer = f"{SAFETY_BODY}/properties/a/oneOf"
+    assert ("unsupported_schema_composition", pointer) in without_pass
+    assert with_pass == without_pass
+
+
+def test_omitted_schema_diagnostics_do_not_change_the_expansion_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    body = {
+        "type": "object",
+        "properties": {f"p{i}": {"$ref": "#/components/schemas/Leaf"} for i in range(30)},
+    }
+    monkeypatch.setattr(generator_module, "_MAX_ENDPOINT_EXPANSIONS", 1)
+
+    plain = safety_suite(body, schemas={"Leaf": {"type": "string"}})
+    unsupported = safety_suite(body, schemas={"Leaf": {"type": "string", "not": {}}})
+
+    def budget_pairs(suite: GeneratedTestSuite) -> list[tuple[str, str | None]]:
+        return [pair for pair in diagnostic_pairs(suite) if pair[0].startswith("generation_")]
+
+    assert budget_pairs(plain) and budget_pairs(unsupported) == budget_pairs(plain)
+    assert case_signature(plain) == case_signature(unsupported)
+
+
+# Depth limit boundary -------------------------------------------------------------------
+
+
+def required_chain(depth: int) -> dict[str, object]:
+    schema: dict[str, object] = {"type": "string"}
+    for _ in range(depth):
+        schema = {"type": "object", "required": ["c"], "properties": {"c": schema}}
+    return schema
+
+
+def test_a_required_chain_of_32_levels_is_generated() -> None:
+    suite = safety_suite(required_chain(32))
+
+    assert suite.cases[0].category == "positive"
+    assert "schema_depth_limit" not in {item.code for item in suite.diagnostics}
+
+
+def test_a_required_chain_of_33_levels_reports_the_depth_limit() -> None:
+    suite = safety_suite(required_chain(33))
+
+    assert suite.cases == ()
+    assert [item.code for item in suite.diagnostics] == ["schema_depth_limit"]
+    assert suite.diagnostics[0].source_pointer == SAFETY_BODY + "/properties/c" * 33
+
+
+def test_an_optional_chain_beyond_the_depth_limit_is_neither_reported_nor_raised() -> None:
+    schema: dict[str, object] = {"not": {}}
+    for _ in range(40):
+        schema = {"type": "object", "properties": {"c": schema}}
+
+    suite = safety_suite(schema)
+
+    assert suite.cases[0].request_body.value == {}  # type: ignore[union-attr]
+    assert diagnostic_pairs(suite) == []
+
+
+def test_an_optional_chain_at_the_depth_limit_still_reports_its_keyword() -> None:
+    schema: dict[str, object] = {"not": {}}
+    for _ in range(32):
+        schema = {"type": "object", "properties": {"c": schema}}
+
+    suite = safety_suite(schema)
+
+    assert diagnostic_pairs(suite) == [
+        ("unsupported_schema_composition", SAFETY_BODY + "/properties/c" * 32 + "/not")
+    ]
+
+
+# Contradictory constraints versus generator limits -------------------------------------
+
+CONTRADICTIONS = [
+    ({"type": "integer", "minimum": 10, "maximum": 5}, "3.1.1", "maximum", "minimum (10) is greater than maximum (5)"),
+    ({"type": "number", "minimum": 1.5, "maximum": 1.25}, "3.1.1", "maximum", "is greater than"),
+    ({"type": "integer", "exclusiveMinimum": 5, "exclusiveMaximum": 5}, "3.1.1", "exclusiveMaximum", "equals"),
+    ({"type": "integer", "minimum": 5, "exclusiveMaximum": 5}, "3.1.1", "exclusiveMaximum", "equals"),
+    ({"type": "integer", "exclusiveMinimum": 7, "maximum": 7}, "3.1.1", "maximum", "equals"),
+    ({"type": "integer", "minimum": 5, "maximum": 5, "exclusiveMaximum": True}, "3.0.3", "exclusiveMaximum", "equals"),
+    ({"type": "integer", "minimum": 1.2, "maximum": 1.8}, "3.1.1", "maximum", "No integer lies in the range"),
+    ({"type": "integer", "exclusiveMinimum": 1, "exclusiveMaximum": 2}, "3.1.1", "exclusiveMaximum", "No integer lies in the range"),
+    ({"type": "integer", "multipleOf": 10, "minimum": 11, "maximum": 19}, "3.1.1", "multipleOf", "multiple of 10"),
+    ({"type": "number", "multipleOf": 10, "minimum": 11, "maximum": 19}, "3.1.1", "multipleOf", "multiple of 10"),
+    ({"type": "number", "multipleOf": 0.25, "exclusiveMinimum": 0.3, "exclusiveMaximum": 0.4}, "3.1.1", "multipleOf", "multiple of 0.25"),
+    ({"type": "integer", "multipleOf": 1.5, "minimum": 10, "maximum": 11}, "3.1.1", "multipleOf", "multiple of 1.5"),
+    ({"type": "string", "minLength": 5, "maxLength": 2}, "3.1.1", "maxLength", "minLength (5) is greater than maxLength (2)"),
+    ({"type": "array", "items": {"type": "string"}, "minItems": 3, "maxItems": 1}, "3.1.1", "maxItems", "minItems (3) is greater than maxItems (1)"),
+    ({"type": "string", "minLength": 200, "maxLength": 150}, "3.1.1", "maxLength", "greater than maxLength"),
+]
+
+
+@pytest.mark.parametrize(("schema", "version", "keyword", "fragment"), CONTRADICTIONS)
+def test_contradictory_constraints_have_their_own_diagnostic(
+    schema: dict[str, object], version: str, keyword: str, fragment: str
+) -> None:
+    suite = property_suite(schema, version=version)
+
+    assert suite.cases == ()
+    assert diagnostic_pairs(suite) == [
+        ("contradictory_schema_constraints", f"{SAFETY_BODY}/properties/a/{keyword}")
+    ]
+    assert fragment in suite.diagnostics[0].message
+
+
+@pytest.mark.parametrize(("schema", "version", "keyword", "fragment"), CONTRADICTIONS[:3])
+def test_a_contradiction_in_an_omitted_optional_property_is_not_examined(
+    schema: dict[str, object], version: str, keyword: str, fragment: str
+) -> None:
+    # An optional property is not generated, so the positive path never examines it;
+    # the baseline stays valid and no contradiction is claimed.
+    suite = property_suite(schema, version=version, required=False)
+
+    assert suite.cases[0].category == "positive"
+    assert suite.cases[0].request_body.value == {}  # type: ignore[union-attr]
+    assert "contradictory_schema_constraints" not in {item.code for item in suite.diagnostics}
+
+
+LIMITS = [
+    ({"type": "string", "minLength": 101}, "minLength", "at most 100 characters"),
+    ({"type": "string", "minLength": 101, "maxLength": 150}, "minLength", "at most 100 characters"),
+    ({"type": "array", "items": {"type": "string"}, "minItems": 101}, "minItems", "at most 100 items"),
+    ({"type": "array", "items": {"type": "string"}, "minItems": 101, "maxItems": 500}, "minItems", "at most 100 items"),
+    ({"type": "array", "items": {"type": "string"}, "minItems": HUGE_INTEGER}, "minItems", "more than 4300 digits"),
+]
+
+
+@pytest.mark.parametrize(("schema", "keyword", "fragment"), LIMITS)
+def test_a_satisfiable_schema_above_the_generator_limit_is_not_called_contradictory(
+    schema: dict[str, object], keyword: str, fragment: str
+) -> None:
+    suite = property_suite(schema)
+
+    assert suite.cases == ()
+    assert diagnostic_pairs(suite) == [
+        ("schema_generation_limit_exceeded", f"{SAFETY_BODY}/properties/a/{keyword}")
+    ]
+    assert fragment in suite.diagnostics[0].message
+    assert "satisfiable" in suite.diagnostics[0].message
+
+
+@pytest.mark.parametrize(
+    ("schema", "version"),
+    [
+        ({"type": "integer", "minimum": 5, "maximum": 5}, "3.1.1"),
+        ({"type": "integer", "multipleOf": 10, "minimum": 10, "maximum": 19}, "3.1.1"),
+        ({"type": "number", "multipleOf": 0.25, "minimum": 0.3, "maximum": 0.5}, "3.1.1"),
+        ({"type": "integer", "multipleOf": 1.5, "minimum": 10, "maximum": 12}, "3.1.1"),
+        ({"type": "string", "minLength": 100, "maxLength": 100}, "3.1.1"),
+        ({"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}, "3.1.1"),
+        ({"type": "integer", "minimum": 5, "maximum": 5, "exclusiveMaximum": False}, "3.0.3"),
+    ],
+)
+def test_satisfiable_constraints_still_generate_a_valid_positive_value(
+    schema: dict[str, object], version: str
+) -> None:
+    suite = property_suite(schema, version=version)
+
+    assert suite.cases[0].category == "positive"
+    assert not {item.code for item in suite.diagnostics} & {
+        "contradictory_schema_constraints",
+        "schema_generation_limit_exceeded",
+        "no_positive_schema_value",
+    }
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": ["integer", "null"], "minimum": 10, "maximum": 5},
+        {"minimum": 10, "maximum": 5},
+        {"type": "array", "items": {"type": "boolean"}, "minItems": 3, "uniqueItems": True},
+        {"type": "integer", "format": "int32", "minimum": 2147483648},
+    ],
+)
+def test_a_schema_that_may_still_have_a_value_keeps_the_generic_diagnostic(
+    schema: dict[str, object],
+) -> None:
+    suite = property_suite(schema)
+
+    if suite.cases:
+        # A null (or any untyped) value is valid, so the schema is not contradictory.
+        assert "contradictory_schema_constraints" not in {item.code for item in suite.diagnostics}
+    else:
+        assert [item.code for item in suite.diagnostics] == ["no_positive_schema_value"]
+
+
+def test_a_nullable_openapi_30_schema_is_not_called_contradictory() -> None:
+    suite = property_suite(
+        {"type": "integer", "nullable": True, "minimum": 10, "maximum": 5}, version="3.0.3"
+    )
+
+    assert "contradictory_schema_constraints" not in {item.code for item in suite.diagnostics}
+
+
+def test_contradiction_diagnostics_are_deterministic_and_ordered_by_endpoint() -> None:
+    def endpoint(path: str, schema: dict[str, object]) -> Endpoint:
+        return make_endpoint(
+            path,
+            "post",
+            request_body=body_with_schema(
+                {"type": "object", "required": ["a"], "properties": {"a": schema}}
+            ),
+        )
+
+    result = make_result(
+        endpoint("/b", {"type": "string", "minLength": 9, "maxLength": 3}),
+        endpoint("/a", {"type": "string", "minLength": 101}),
+    )
+
+    runs = [generate_test_suite(result) for _ in range(2)]
+
+    assert runs[0] == runs[1]
+    assert [(item.endpoint_path, item.code) for item in runs[0].diagnostics] == [
+        ("/b", "contradictory_schema_constraints"),
+        ("/a", "schema_generation_limit_exceeded"),
+    ]

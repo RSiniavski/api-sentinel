@@ -4,6 +4,7 @@ import json
 
 import pytest
 
+from app.services.openapi import validator as validator_module
 from app.services.openapi import (
     OpenAPIParseError,
     OpenAPIValidationError,
@@ -471,3 +472,200 @@ def test_openapi_31_validator_accepts_malformed_xml_and_external_docs_objects(
     # Recorded behavior: for OpenAPI 3.1 these Schema Object fields are not checked,
     # so the Generator checks their form itself.
     assert parse_annotated("3.1.1", schema)["paths"]["/ping"]["post"]
+
+
+NESTING_DEPTH = 20_000
+OVERSIZED_DIGITS = 5_000  # above CPython's default limit of 4,300 digits for int/str conversion
+
+
+def nested_json_document() -> str:
+    return (
+        '{"openapi": "3.1.1", "info": {"title": "t", "version": "1"}, "paths": {}, "x-deep": '
+        + "[" * NESTING_DEPTH
+        + "]" * NESTING_DEPTH
+        + "}"
+    )
+
+
+def nested_yaml_document() -> str:
+    return (
+        "openapi: 3.1.1\ninfo: {title: t, version: '1'}\npaths: {}\nx-deep: "
+        + "[" * NESTING_DEPTH
+        + "]" * NESTING_DEPTH
+        + "\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("content", "filename"),
+    [
+        pytest.param(nested_json_document(), "deep.json", id="json"),
+        pytest.param(nested_yaml_document(), "deep.yaml", id="yaml"),
+    ],
+)
+def test_excessive_nesting_raises_a_typed_parse_error(content: str, filename: str) -> None:
+    with pytest.raises(OpenAPIParseError, match="nested too deeply") as caught:
+        parse_openapi_document(content, filename)
+
+    assert isinstance(caught.value.__cause__, RecursionError)
+
+
+def deeply_nested_schema_document(depth: int, version: str = "3.0.3") -> dict:
+    schema: dict = {"type": "string"}
+    for _ in range(depth):
+        schema = {"type": "object", "properties": {"c": schema}}
+    document = openapi_document(version)
+    document["paths"] = {
+        "/ping": {
+            "post": {
+                "requestBody": {"content": {"application/json": {"schema": schema}}},
+                "responses": {"200": {"description": "OK"}},
+            }
+        }
+    }
+    return document
+
+
+def test_real_validator_recursion_failure_is_a_typed_parse_error_for_json() -> None:
+    # No monkeypatching. The JSON decoder loads this document; the jsonschema walk
+    # inside openapi_spec_validator (OpenAPI 3.0 schema meta-validation, which
+    # recurses through $ref, oneOf and properties) then exceeds the recursion limit.
+    content = json.dumps(deeply_nested_schema_document(400))
+    assert json.loads(content)  # the decoder accepts it
+
+    with pytest.raises(OpenAPIValidationError) as direct:
+        validator_module.validate_openapi_document(json.loads(content))
+    assert isinstance(direct.value.__cause__, RecursionError)  # the real chain
+
+    with pytest.raises(OpenAPIParseError, match="nested too deeply to be validated") as caught:
+        parse_openapi_document(content, "deep.json")
+
+    assert isinstance(caught.value.__cause__, RecursionError)
+
+
+def test_real_validator_recursion_failure_is_a_typed_parse_error_for_yaml() -> None:
+    # JSON text is valid YAML; this depth is low enough for the YAML loader.
+    content = json.dumps(deeply_nested_schema_document(150))
+
+    with pytest.raises(OpenAPIParseError, match="nested too deeply") as caught:
+        parse_openapi_document(content, "deep.yaml")
+
+    assert isinstance(caught.value.__cause__, RecursionError)
+
+
+def test_an_ordinary_validator_error_is_not_converted_by_the_recursion_handling() -> None:
+    document = openapi_document("3.0.3")
+    del document["info"]["version"]
+
+    with pytest.raises(OpenAPIValidationError) as caught:
+        parse_openapi_document(json.dumps(document), "invalid.json")
+
+    assert not isinstance(caught.value, OpenAPIParseError)
+    assert not isinstance(caught.value.__cause__, RecursionError)
+
+
+def test_a_deep_document_that_the_validator_accepts_is_not_rejected() -> None:
+    # OpenAPI 3.1 documents of this depth validate; nesting alone is not an error.
+    document = deeply_nested_schema_document(400, "3.1.1")
+
+    assert parse_openapi_document(json.dumps(document), "deep.json") == document
+
+
+def test_nesting_that_only_the_validator_cannot_traverse_is_also_a_typed_parse_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Whether a very deep document fails in the decoder or later in the specification
+    # validator depends on the interpreter; both must give the same typed error. The
+    # decoder accepts this document, and the validator is made to run out of recursion.
+    def exhausted(document: object) -> None:
+        raise RecursionError("maximum recursion depth exceeded")
+
+    monkeypatch.setattr(validator_module, "validate", exhausted)
+
+    with pytest.raises(OpenAPIParseError, match="nested too deeply") as caught:
+        parse_openapi_document(json.dumps(openapi_document("3.1.1")), "doc.json")
+
+    assert isinstance(caught.value.__cause__, RecursionError)
+
+
+def test_a_validator_failure_that_is_not_recursion_stays_a_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def failing(document: object) -> None:
+        raise ValueError("bad")
+
+    monkeypatch.setattr(validator_module, "validate", failing)
+
+    with pytest.raises(OpenAPIValidationError):
+        parse_openapi_document(json.dumps(openapi_document("3.1.1")), "doc.json")
+
+
+def test_the_validator_itself_still_reports_recursion_as_a_validation_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def exhausted(document: object) -> None:
+        raise RecursionError
+
+    monkeypatch.setattr(validator_module, "validate", exhausted)
+
+    with pytest.raises(OpenAPIValidationError):
+        validator_module.validate_openapi_document(openapi_document("3.1.1"))
+
+
+def test_a_moderately_nested_document_is_still_accepted() -> None:
+    document = openapi_document("3.1.1")
+    nested: object = 1
+    for _ in range(50):
+        nested = [nested]
+    document["x-nested"] = nested
+
+    assert parse_openapi_document(json.dumps(document), "nested.json") == document
+
+
+@pytest.mark.parametrize(
+    ("template", "filename"),
+    [
+        pytest.param(
+            '{"openapi": "3.1.1", "info": {"title": "t", "version": "1"}, "paths": {}, '
+            '"x-number": %s}',
+            "big.json",
+            id="json",
+        ),
+        pytest.param(
+            "openapi: 3.1.1\ninfo: {title: t, version: '1'}\npaths: {}\nx-number: %s\n",
+            "big.yaml",
+            id="yaml",
+        ),
+    ],
+)
+def test_an_oversized_integer_literal_raises_a_typed_parse_error(
+    template: str, filename: str
+) -> None:
+    content = template % ("1" + "0" * OVERSIZED_DIGITS)
+
+    with pytest.raises(OpenAPIParseError, match="cannot be loaded") as caught:
+        parse_openapi_document(content, filename)
+
+    assert isinstance(caught.value.__cause__, ValueError)
+    assert not isinstance(caught.value.__cause__, json.JSONDecodeError)
+
+
+def test_an_integer_literal_below_the_digit_limit_is_still_accepted() -> None:
+    document = openapi_document("3.1.1")
+    document["x-number"] = 10**4000
+
+    assert parse_openapi_document(json.dumps(document), "big.json")["x-number"] == 10**4000
+
+
+def test_a_yaml_value_that_cannot_be_built_raises_a_typed_parse_error() -> None:
+    content = "openapi: 3.1.1\ninfo: {title: t, version: '1'}\npaths: {}\nx-date: 2001-13-45\n"
+
+    with pytest.raises(OpenAPIParseError, match="cannot be loaded"):
+        parse_openapi_document(content, "date.yaml")
+
+
+def test_syntax_errors_keep_their_own_message_after_the_new_handlers() -> None:
+    with pytest.raises(OpenAPIParseError, match="Invalid JSON syntax"):
+        parse_openapi_document('{"openapi": ', "broken.json")
+    with pytest.raises(OpenAPIParseError, match="Invalid YAML syntax"):
+        parse_openapi_document("openapi: [unclosed", "broken.yaml")

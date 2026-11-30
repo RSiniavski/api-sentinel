@@ -1409,3 +1409,68 @@ def test_header_identity_results_and_errors_are_deterministic_and_do_not_mutate_
     assert len(outputs) == 1
     assert messages == {"Duplicate header parameters 'a-b' and 'A-B' at operation GET /items."}
     assert (json.dumps(valid, sort_keys=True), json.dumps(invalid, sort_keys=True)) == snapshots
+
+
+def document_with_inline_body_schema(depth: int) -> dict[str, object]:
+    schema: dict[str, object] = {"type": "string"}
+    for _ in range(depth):
+        schema = {"type": "object", "properties": {"c": schema}}
+    document = openapi_document("3.1.1")
+    document["paths"] = {
+        "/items": {
+            "post": {
+                "requestBody": {"content": {"application/json": {"schema": schema}}},
+                "responses": {"200": {"description": "OK"}},
+            }
+        }
+    }
+    return document
+
+
+@pytest.mark.parametrize("depth", [300, 2_000])
+def test_a_schema_nested_beyond_the_recursion_limit_raises_a_typed_error(depth: int) -> None:
+    with pytest.raises(OpenAPINormalizationError, match="nested too deeply") as caught:
+        normalize_openapi_document(document_with_inline_body_schema(depth))
+
+    assert isinstance(caught.value.__cause__, RecursionError)
+
+
+@pytest.mark.parametrize("depth", [127, 128, 200])
+def test_nesting_is_not_limited_by_the_recursion_guard_of_model_validation(depth: int) -> None:
+    # Pydantic's own guard rejects a recursive JSON value after a fixed number of
+    # validation levels (error type `recursion_loop`); how many schema levels that is
+    # depends on the Pydantic version. The Schema model must not depend on it.
+    result = normalize_openapi_document(document_with_inline_body_schema(depth))
+
+    body = result.api.endpoints[0].request_body
+    assert isinstance(body, RequestBody)
+    raw = body.content["application/json"].schema.raw
+    levels = 0
+    while "properties" in raw:
+        raw = raw["properties"]["c"]
+        levels += 1
+    assert levels == depth
+
+
+def test_a_deeply_nested_schema_with_an_invalid_value_is_still_rejected() -> None:
+    document = document_with_inline_body_schema(200)
+    schema = document["paths"]["/items"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+    while "properties" in schema["properties"]["c"]:
+        schema = schema["properties"]["c"]
+    schema["properties"]["c"] = {"type": "string", "default": object()}
+
+    with pytest.raises(OpenAPINormalizationError):
+        normalize_openapi_document(document)
+
+
+def test_a_moderately_nested_inline_schema_is_still_normalized() -> None:
+    result = normalize_openapi_document(document_with_inline_body_schema(50))
+
+    body = result.api.endpoints[0].request_body
+    assert isinstance(body, RequestBody)
+    raw = body.content["application/json"].schema.raw
+    depth = 0
+    while "properties" in raw:
+        raw = raw["properties"]["c"]
+        depth += 1
+    assert depth == 50 and raw == {"type": "string"}
