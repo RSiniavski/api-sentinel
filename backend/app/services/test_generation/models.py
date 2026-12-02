@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from app.services.openapi.models import (
     JsonValue,
@@ -36,17 +36,79 @@ class GeneratedBody(GeneratedModel):
     value: JsonValue
 
 
+class NestedResponseReference(GeneratedModel):
+    """One local `$ref` found inside a resolved response schema.
+
+    Only an index entry: the nested reference stays unchanged in
+    `ResolvedResponseSchema.resolved.raw` and no target schema is copied.
+    """
+
+    # JSON Pointer (RFC 6901) of the schema node that holds the `$ref`.
+    source_pointer: str
+    reference_uri: str
+    # Every reference followed from `reference_uri` to the final target, in order.
+    reference_chain: tuple[str, ...]
+    # JSON Pointer of the declaration of the final, non-reference target.
+    target_pointer: str
+    # True when the final target is already being traversed (structural recursion).
+    recursive: bool = False
+
+
+class NestedResponseStop(GeneratedModel):
+    """Why the nested-reference index of one snapshot is incomplete.
+
+    `source_pointer` is the first schema node that was not processed and
+    `reference_uri` the `$ref` of that node, if it has one. Both are left out
+    when they did not fit the retained-metadata allowance; the reason is always kept.
+    """
+
+    reason: Literal["closure_work", "closure_size", "suite_work", "endpoint_size", "suite_size"]
+    source_pointer: str | None = None
+    reference_uri: str | None = None
+
+    @model_validator(mode="after")
+    def _uri_needs_pointer(self) -> NestedResponseStop:
+        if self.reference_uri is not None and self.source_pointer is None:
+            raise ValueError("reference_uri requires source_pointer")
+        return self
+
+
+class NestedResponseReferences(GeneratedModel):
+    """The deterministic, bounded index of nested local references of one snapshot.
+
+    `complete` is true exactly when `stop` is None. `unresolved` counts the
+    schema nodes whose `$ref` was reached by the traversal and could not be
+    resolved; it is independent of how many entries were retained.
+    """
+
+    references: tuple[NestedResponseReference, ...] = ()
+    unresolved: int = Field(default=0, ge=0)
+    complete: bool = True
+    stop: NestedResponseStop | None = None
+
+    @model_validator(mode="after")
+    def _complete_matches_stop(self) -> NestedResponseReferences:
+        if self.complete != (self.stop is None):
+            raise ValueError("complete must be true exactly when stop is None")
+        return self
+
+
 class ResolvedResponseSchema(GeneratedModel):
     """A response schema whose top-level local reference chain was followed.
 
     `resolved` is a detached copy of the final component schema; references
-    nested inside it are not resolved.
+    nested inside it are not resolved and stay unchanged. `nested_references`
+    indexes them: None means the nested references were not inspected (no
+    metadata allowance was left); otherwise it is an object (see
+    NestedResponseReferences). A None value is serialized as an explicit
+    `null` (25 bytes in compact JSON); that cost is not part of any budget.
     """
 
     reference_chain: tuple[str, ...]
     # JSON Pointer of the declaration of the final, non-reference schema.
     pointer: str
     resolved: Schema
+    nested_references: NestedResponseReferences | None = None
 
 
 class ResponseHeaderExpectation(GeneratedModel):

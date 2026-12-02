@@ -37,6 +37,8 @@ from app.services.test_generation import (
     GeneratedTestSuite,
     GenerationDiagnostic,
     LinkRequestBody,
+    NestedResponseReference,
+    NestedResponseReferences,
     ResolvedResponseSchema,
     ResponseExpectation,
     ResponseHeaderExpectation,
@@ -4692,6 +4694,7 @@ def test_direct_response_reference_is_resolved_into_the_expectation() -> None:
                 reference_chain=("#/components/schemas/Problem",),
                 pointer="/components/schemas/Problem",
                 resolved=Schema(raw={"type": "object"}),
+                nested_references=NestedResponseReferences(),
             )
         },
     )
@@ -14761,6 +14764,7 @@ JSON_MEDIA = "application/json"
 RESPONSES_POINTER = "/paths/~1items/get/responses"
 SCHEMA_SUFFIX = "content/application~1json/schema"
 ITEM_URI = "#/components/schemas/Item"
+TAG_URI = "#/components/schemas/Tag"
 ITEM_RAW: dict[str, object] = {
     "type": "object",
     "properties": {"id": {"type": "integer"}, "tags": {"$ref": "#/components/schemas/Tag"}},
@@ -14824,7 +14828,7 @@ def test_direct_response_schema_reference_is_resolved_and_the_declared_schema_ke
 ) -> None:
     suite = response_suite(
         {"200": schema_response({"$ref": ITEM_URI})},
-        components_with(schemas={"Item": ITEM_RAW}),
+        components_with(schemas={"Item": ITEM_RAW, "Tag": {"type": "string"}}),
         version=version,
     )
 
@@ -14835,6 +14839,16 @@ def test_direct_response_schema_reference_is_resolved_and_the_declared_schema_ke
             reference_chain=(ITEM_URI,),
             pointer="/components/schemas/Item",
             resolved=Schema(raw=ITEM_RAW),  # type: ignore[arg-type]
+            nested_references=NestedResponseReferences(
+                references=(
+                    NestedResponseReference(
+                        source_pointer="/components/schemas/Item/properties/tags",
+                        reference_uri=TAG_URI,
+                        reference_chain=(TAG_URI,),
+                        target_pointer="/components/schemas/Tag",
+                    ),
+                )
+            ),
         )
     }
     assert suite.diagnostics == ()
@@ -14862,14 +14876,19 @@ def test_response_schema_alias_chain_keeps_every_hop_and_the_final_pointer() -> 
     assert snapshot.resolved == Schema(raw={"type": "string"})
 
 
-def test_nested_references_stay_unresolved_inside_the_resolved_snapshot() -> None:
+def test_nested_references_stay_unchanged_inside_the_resolved_snapshot_and_are_indexed() -> None:
     suite = response_suite(
         {"200": schema_response({"$ref": ITEM_URI})},
         components_with(schemas={"Item": ITEM_RAW, "Tag": {"type": "string"}}),
     )
 
-    resolved = baseline_expectation(suite).resolved_schemas_by_media_type[JSON_MEDIA].resolved
-    assert resolved.raw["properties"]["tags"] == {"$ref": "#/components/schemas/Tag"}  # type: ignore[index]
+    snapshot = baseline_expectation(suite).resolved_schemas_by_media_type[JSON_MEDIA]
+    assert snapshot.resolved.raw["properties"]["tags"] == {"$ref": TAG_URI}  # type: ignore[index]
+    assert snapshot.nested_references is not None
+    assert [entry.target_pointer for entry in snapshot.nested_references.references] == [
+        "/components/schemas/Tag"
+    ]
+    assert snapshot.nested_references.complete is True
 
 
 def test_resolved_response_schema_hops_are_counted_once_per_traversal_hop() -> None:
@@ -15086,7 +15105,7 @@ def test_resolved_response_schemas_are_isolated_from_components_and_other_cases(
         name="q", location="query", required=True,
         schema=Schema(raw={"type": "string"}), source_scope="operation",
     )
-    components = components_with(schemas={"Item": ITEM_RAW})
+    components = components_with(schemas={"Item": ITEM_RAW, "Tag": {"type": "string"}})
     result = make_result(
         make_endpoint(
             "/items",

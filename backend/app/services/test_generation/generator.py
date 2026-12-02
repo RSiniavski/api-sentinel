@@ -41,6 +41,9 @@ from app.services.test_generation.models import (
     GeneratedTestSuite,
     GenerationDiagnostic,
     LinkRequestBody,
+    NestedResponseReference,
+    NestedResponseReferences,
+    NestedResponseStop,
     ResolvedResponseSchema,
     ResponseExpectation,
     ResponseHeaderExpectation,
@@ -411,9 +414,11 @@ def generate_test_suite(result: NormalizationResult) -> GeneratedTestSuite:
     try:
         budget = _GenerationBudget()
         budget_token = _BUDGET.set(budget)
+        nested_token = _NESTED.set(_NestedState())
         try:
             return _generate_suite(result, budget)
         finally:
+            _NESTED.reset(nested_token)
             _BUDGET.reset(budget_token)
     finally:
         _SCHEMA_COMPONENTS.reset(components_token)
@@ -476,8 +481,12 @@ def _generate_suite(result: NormalizationResult, budget: _GenerationBudget) -> G
     cases: list[GeneratedTestCase] = []
     diagnostics: list[GenerationDiagnostic] = []
     endpoints = result.api.endpoints
+    nested = _NESTED.get()
     for index, endpoint in enumerate(endpoints):
         budget.begin_endpoint()
+        if nested is not None:
+            nested.begin_endpoint()
+        first_case = len(cases)
         first_diagnostic = len(diagnostics)
         step_name = "positive_baseline"
         exhausted: _BudgetExhausted | None = None
@@ -529,6 +538,9 @@ def _generate_suite(result: NormalizationResult, budget: _GenerationBudget) -> G
                     ]
                 )
             )
+        if nested is not None:
+            # The metadata was copied into every case the endpoint really retained.
+            nested.settle_endpoint(len(cases) - first_case)
         if exhausted is not None:
             diagnostics.append(
                 _budget_diagnostic(
@@ -4545,6 +4557,442 @@ def _parse_response_link(
     )
 
 
+# ---------------------------------------------------------------------------
+# Nested references of resolved response schemas (Step 8.42).
+#
+# A resolved response schema keeps its nested `$ref` values unchanged. The
+# traversal below only indexes them (ResolvedResponseSchema.nested_references);
+# it never copies a target schema and never validates a response. Every limit
+# counts deterministic units, never time or memory:
+#   * work units (a node expansion costs 1 + its child slots, every reference
+#     resolution attempt costs 1): _NESTED_CLOSURE_WORK per closure and
+#     _NESTED_SUITE_WORK per suite;
+#   * cost units of the retained metadata. One unit is one UTF-8 byte of a
+#     JSON-escaped string, or a fixed amount for the syntax around it, chosen so
+#     that the units are an upper bound of the additional bytes of compact
+#     `model_dump_json()` output compared with `"nested_references":null`.
+# The 128 MiB ledger bounds those cost units over all retained cases. It does not
+# bound Python memory, the total JSON size of a suite, the existing resolved or
+# declared schema copies, or the 25 bytes of the explicit `null` that every
+# snapshot copy without metadata serializes (that overhead is not budgeted).
+# ---------------------------------------------------------------------------
+_NESTED_INCOMPLETE_CODE = "nested_response_schema_resolution_incomplete"
+_NESTED_CLOSURE_WORK = 4_096
+_NESTED_SUITE_WORK = 4_194_304
+_NESTED_CLOSURE_BYTES = 48 * 1024
+_NESTED_CLOSURE_OVERHEAD = 256
+_NESTED_CACHE_BYTES = 8 * 1024 * 1024
+_NESTED_ENDPOINT_ALLOWANCE = 64 * 1024
+_SUITE_RESPONSE_METADATA_BYTES = 128 * 1024 * 1024
+_NESTED_OBJECT_COST = 64
+_NESTED_ENTRY_COST = 128
+_NESTED_STOP_COST = 72
+_NESTED_ISSUE_COST = 128
+# Characters that Pydantic's JSON serializer may escape: quote, backslash and the
+# C0 controls (verified: DEL and everything above U+007F is written unescaped).
+_JSON_ESCAPED = dict.fromkeys((0x22, 0x5C, *range(0x20)))
+_NESTED_ACTIVE = 1
+_NESTED_DONE = 2
+
+
+def _json_string_cost(value: str) -> int:
+    """Upper bound of the additional compact-JSON bytes of one string value.
+
+    The UTF-8 length plus 5 for every character that may be escaped (an escaped
+    control character takes at most 6 bytes). Lone surrogates cannot be
+    serialized at all; they are counted as 3 bytes so the function never raises.
+    """
+    escaped = len(value) - len(value.translate(_JSON_ESCAPED))
+    return len(value.encode("utf-8", "surrogatepass")) + 5 * escaped
+
+
+def _nested_entry_cost(
+    source_pointer: str,
+    reference_uri: str,
+    reference_chain: tuple[str, ...],
+    target_pointer: str,
+) -> int:
+    return (
+        _NESTED_ENTRY_COST
+        + _json_string_cost(source_pointer)
+        + _json_string_cost(reference_uri)
+        + _json_string_cost(target_pointer)
+        + sum(_json_string_cost(uri) + 3 for uri in reference_chain)
+    )
+
+
+def _nested_stop_cost(source_pointer: str | None, reference_uri: str | None) -> int:
+    cost = _NESTED_STOP_COST
+    if source_pointer is not None:
+        cost += _json_string_cost(source_pointer)
+    if reference_uri is not None:
+        cost += _json_string_cost(reference_uri)
+    return cost
+
+
+def _nested_object_cost(entry_costs: int, unresolved: int, stop_cost: int) -> int:
+    """Cost of one retained NestedResponseReferences object.
+
+    `unresolved` is at most a few hundred (every counted failure also stores an
+    issue of at least _NESTED_ISSUE_COST units in a 48 KiB closure), so the three
+    digits covered by the fixed cost are never exceeded in practice; the term
+    keeps the bound true for any value.
+    """
+    return (
+        _NESTED_OBJECT_COST
+        + max(0, len(str(unresolved)) - 3)
+        + entry_costs
+        + stop_cost
+    )
+
+
+class _NestedEntry(NamedTuple):
+    source_pointer: str
+    reference_uri: str
+    reference_chain: tuple[str, ...]
+    target_pointer: str
+    recursive: bool
+    cost: int
+
+
+class _NestedIssue(NamedTuple):
+    code: str
+    message: str
+    pointer: str
+    reference_uri: str | None
+
+
+class _NestedStopInfo(NamedTuple):
+    reason: str
+    source_pointer: str | None
+    reference_uri: str | None
+    cost: int
+
+
+class _NestedClosure(NamedTuple):
+    """Everything one root target contributes. It holds no endpoint data."""
+
+    entries: tuple[_NestedEntry, ...]
+    issues: tuple[_NestedIssue, ...]
+    stop: _NestedStopInfo | None
+    unresolved: int
+    cost: int  # cache cost units
+    reusable: bool  # false for a result cut by the suite work limit
+
+
+class _NestedRefused(Exception):
+    """A work or size limit refused the next operation; it was not executed."""
+
+    def __init__(self, reason: str) -> None:
+        super().__init__(reason)
+        self.reason = reason
+
+
+class _NestedState:
+    """Suite-scoped state of the nested response references, one per generation call.
+
+    It holds the closure cache (admit-only, never evicted), the remaining suite
+    work, the remaining output ledger and the allowance of the endpoint in
+    progress. It never holds endpoint data or diagnostics.
+    """
+
+    def __init__(self) -> None:
+        self.cache: dict[str, _NestedClosure] = {}
+        self.cache_remaining = _NESTED_CACHE_BYTES
+        self.suite_work_left = _NESTED_SUITE_WORK
+        self.ledger_remaining = _SUITE_RESPONSE_METADATA_BYTES
+        self.allowance = 0
+        self.left = 0
+
+    def begin_endpoint(self) -> None:
+        # Cases are not known yet; the divisor is the largest possible number, so
+        # cases x kept bytes can never exceed the remaining ledger.
+        self.allowance = min(
+            _NESTED_ENDPOINT_ALLOWANCE, self.ledger_remaining // _MAX_ENDPOINT_CASES
+        )
+        self.left = self.allowance
+
+    def settle_endpoint(self, cases_added: int) -> None:
+        """Charge the metadata copied into the cases the endpoint really retained."""
+        self.ledger_remaining -= cases_added * (self.allowance - self.left)
+        self.allowance = 0
+        self.left = 0
+
+
+_NESTED: ContextVar[_NestedState | None] = ContextVar("_NESTED", default=None)
+
+
+def _nested_pointer(base: str, path: Any) -> str:
+    """RFC 6901 pointer of a node: `base` plus the linked path (parent, part)."""
+    parts: list[str] = []
+    while path is not None:
+        path, part = path
+        parts.append(part)
+    return base + "".join(
+        "/" + part.replace("~", "~0").replace("/", "~1") for part in reversed(parts)
+    )
+
+
+def _nested_child_pointer(base: str, part: str) -> str:
+    """Pointer of a keyword of the node at `base`; unlike `_child` it never strips a
+    trailing slash, which is the empty last segment of an empty-named property."""
+    return base + _pointer(part)
+
+
+def _nested_slots(raw: dict[str, Any]) -> int:
+    slots = 0
+    properties = raw.get("properties")
+    if isinstance(properties, dict):
+        slots += len(properties)
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        value = raw.get(keyword)
+        if isinstance(value, list):
+            slots += len(value)
+    for keyword in ("items", "additionalProperties", "not"):
+        if isinstance(raw.get(keyword), dict):
+            slots += 1
+    return slots
+
+
+def _nested_children(raw: dict[str, Any], base: str, path: Any) -> list[tuple[Any, ...]]:
+    """Child schema nodes in the fixed order: properties (sorted by name), items,
+    additionalProperties, allOf, anyOf, oneOf, not. Non-object children are kept
+    out of the stack; they cost nothing beyond the slots already charged."""
+    children: list[tuple[Any, ...]] = []
+    properties = raw.get("properties")
+    if isinstance(properties, dict):
+        parent = (path, "properties")
+        for name in sorted(key for key in properties if isinstance(key, str)):
+            if isinstance(properties[name], dict):
+                children.append(("node", properties[name], base, (parent, name)))
+    for keyword in ("items", "additionalProperties"):
+        if isinstance(raw.get(keyword), dict):
+            children.append(("node", raw[keyword], base, (path, keyword)))
+    for keyword in ("allOf", "anyOf", "oneOf"):
+        value = raw.get(keyword)
+        if isinstance(value, list):
+            parent = (path, keyword)
+            for index, item in enumerate(value):
+                if isinstance(item, dict):
+                    children.append(("node", item, base, (parent, str(index))))
+    if isinstance(raw.get("not"), dict):
+        children.append(("node", raw["not"], base, (path, "not")))
+    return children
+
+
+def _compute_nested_closure(
+    root_raw: Any, root_pointer: str, state: _NestedState
+) -> _NestedClosure:
+    """Index the local references reachable from one root target.
+
+    An explicit-stack depth-first walk, in the fixed child order. A target is
+    traversed once per closure: a reference to a target that is still being
+    traversed is a recursive entry, one to a finished target an ordinary entry.
+    The result depends only on the root and the component schemas, except when
+    the suite work limit cut it (`reusable` is false then).
+    """
+    closure_left = _NESTED_CLOSURE_WORK
+    limit = _NESTED_CLOSURE_BYTES - _NESTED_STOP_COST  # room kept for a stop
+    entries: list[_NestedEntry] = []
+    issues: list[_NestedIssue] = []
+    issue_costs = 0
+    entry_costs = 0
+    stop: _NestedStopInfo | None = None
+
+    def charge(units: int) -> None:
+        # Check first, then charge: a refused operation is never executed.
+        nonlocal closure_left
+        if units > closure_left:
+            raise _NestedRefused("closure_work")
+        if units > state.suite_work_left:
+            raise _NestedRefused("suite_work")
+        closure_left -= units
+        state.suite_work_left -= units
+
+    states: dict[str, int] = {root_pointer: _NESTED_ACTIVE}
+    stack: list[tuple[Any, ...]] = [("node", root_raw, root_pointer, None)]
+    while stack:
+        frame = stack.pop()
+        if frame[0] == "done":
+            states[frame[1]] = _NESTED_DONE
+            continue
+        _, raw, base, path = frame
+        if not isinstance(raw, dict):
+            continue
+        holder_uri = _reference_uri(raw)
+        try:
+            if holder_uri is None:
+                charge(1 + _nested_slots(raw))
+                stack.extend(reversed(_nested_children(raw, base, path)))
+                continue
+            charge(1)
+            holder_pointer = _nested_pointer(base, path)
+            try:
+                target_raw, final_pointer, chain = _follow_schema_reference(
+                    raw,
+                    holder_pointer,
+                    charge=False,
+                    on_attempt=lambda: charge(1),
+                    child_pointer=_nested_child_pointer,
+                )
+            except _UnsupportedOperation as issue:
+                cost = (
+                    _NESTED_ISSUE_COST
+                    + _json_string_cost(issue.pointer)
+                    + (_json_string_cost(issue.reference_uri) if issue.reference_uri else 0)
+                    + _json_string_cost(issue.code)
+                    + _json_string_cost(str(issue))
+                )
+                if entry_costs + issue_costs + cost > limit:
+                    raise _NestedRefused("closure_size") from None
+                issues.append(
+                    _NestedIssue(issue.code, str(issue), issue.pointer, issue.reference_uri)
+                )
+                issue_costs += cost
+                continue
+            cost = _nested_entry_cost(holder_pointer, holder_uri, chain, final_pointer)
+            if entry_costs + issue_costs + cost > limit:
+                raise _NestedRefused("closure_size")
+            entries.append(
+                _NestedEntry(
+                    holder_pointer,
+                    holder_uri,
+                    chain,
+                    final_pointer,
+                    states.get(final_pointer) == _NESTED_ACTIVE,
+                    cost,
+                )
+            )
+            entry_costs += cost
+            if final_pointer not in states:
+                states[final_pointer] = _NESTED_ACTIVE
+                stack.append(("done", final_pointer))
+                stack.append(("node", target_raw, final_pointer, None))
+        except _NestedRefused as refused:
+            # The first node that was not processed: the refused node itself, or the
+            # holder whose resolution was refused. Its pointer and `$ref` are kept
+            # only if they fit the room left in the closure.
+            stop_pointer = _nested_pointer(base, path)
+            detail_cost = _nested_stop_cost(stop_pointer, holder_uri)
+            content = entry_costs + issue_costs
+            if content + detail_cost <= _NESTED_CLOSURE_BYTES:
+                stop = _NestedStopInfo(refused.reason, stop_pointer, holder_uri, detail_cost)
+            else:
+                stop = _NestedStopInfo(
+                    refused.reason, None, None, _nested_stop_cost(None, None)
+                )
+            break
+    content = entry_costs + issue_costs + (stop.cost if stop is not None else 0)
+    return _NestedClosure(
+        entries=tuple(entries),
+        issues=tuple(issues),
+        stop=stop,
+        unresolved=len(issues),
+        cost=_NESTED_CLOSURE_OVERHEAD + _json_string_cost(root_pointer) + content,
+        reusable=stop is None or stop.reason != "suite_work",
+    )
+
+
+def _nested_closure(
+    state: _NestedState, root_raw: Any, root_pointer: str
+) -> _NestedClosure:
+    """The closure of a root: from the cache (no work), or computed and admitted.
+
+    Admission is all or nothing and nothing is ever evicted, so a stored closure
+    never changes. A closure that does not fit is used once and computed again,
+    with its work charged again, when it is needed again.
+    """
+    closure = state.cache.get(root_pointer)
+    if closure is None:
+        closure = _compute_nested_closure(root_raw, root_pointer, state)
+        if closure.reusable and closure.cost <= state.cache_remaining:
+            state.cache[root_pointer] = closure
+            state.cache_remaining -= closure.cost
+    return closure
+
+
+def _nested_references_for(
+    state: _NestedState, root_raw: Any, root_pointer: str, chain: tuple[str, ...]
+) -> tuple[
+    NestedResponseReferences | None,
+    _NestedClosure | None,
+    tuple[str, str, str | None] | None,
+]:
+    """Build the retained metadata of one snapshot within the endpoint allowance.
+
+    Returns the metadata (None if the minimum object does not fit, in which case
+    nothing is traversed), the closure used for diagnostics, and the note for the
+    incomplete-index diagnostic: (reason, pointer, reference URI).
+    """
+    if state.left < _NESTED_OBJECT_COST + _NESTED_STOP_COST:
+        return None, None, ("not_inspected", root_pointer, chain[-1])
+    closure = _nested_closure(state, root_raw, root_pointer)
+    left = state.left
+    entries = closure.entries
+    fixed = _nested_object_cost(0, closure.unresolved, 0)
+    total = sum(entry.cost for entry in entries)
+    if closure.stop is None and fixed + total <= left:
+        state.left -= fixed + total
+        return (
+            NestedResponseReferences(
+                references=tuple(_nested_reference(entry) for entry in entries),
+                unresolved=closure.unresolved,
+            ),
+            closure,
+            None,
+        )
+    # Incomplete: keep the longest prefix that still leaves room for a stop.
+    kept = 0
+    running = 0
+    for entry in entries:
+        if fixed + running + entry.cost + _NESTED_STOP_COST > left:
+            break
+        running += entry.cost
+        kept += 1
+    if kept == len(entries) and closure.stop is not None:
+        reason = closure.stop.reason
+        stop_pointer, stop_uri = closure.stop.source_pointer, closure.stop.reference_uri
+    else:
+        reason = (
+            "endpoint_size" if state.allowance == _NESTED_ENDPOINT_ALLOWANCE else "suite_size"
+        )
+        stop_pointer = entries[kept].source_pointer
+        stop_uri = entries[kept].reference_uri
+    note = (reason, stop_pointer or root_pointer, stop_uri if stop_pointer else chain[-1])
+    cost = fixed + running + _NESTED_STOP_COST
+    if stop_pointer is not None:
+        detail_cost = _nested_stop_cost(stop_pointer, stop_uri) - _NESTED_STOP_COST
+        if cost + detail_cost > left:
+            stop_pointer = stop_uri = None  # the reason alone is always kept
+        else:
+            cost += detail_cost
+    state.left -= cost
+    return (
+        NestedResponseReferences(
+            references=tuple(_nested_reference(entry) for entry in entries[:kept]),
+            unresolved=closure.unresolved,
+            complete=False,
+            stop=NestedResponseStop(
+                reason=reason,  # type: ignore[arg-type]
+                source_pointer=stop_pointer,
+                reference_uri=stop_uri,
+            ),
+        ),
+        closure,
+        note,
+    )
+
+
+def _nested_reference(entry: _NestedEntry) -> NestedResponseReference:
+    return NestedResponseReference(
+        source_pointer=entry.source_pointer,
+        reference_uri=entry.reference_uri,
+        reference_chain=entry.reference_chain,
+        target_pointer=entry.target_pointer,
+        recursive=entry.recursive,
+    )
+
+
 def _response_expectations(
     endpoint: Endpoint, endpoint_pointer: str, api: ApiModel
 ) -> tuple[tuple[ResponseExpectation, ...], list[GenerationDiagnostic]]:
@@ -4558,6 +5006,8 @@ def _response_expectations(
     expectations: list[ResponseExpectation] = []
     diagnostics: list[GenerationDiagnostic] = []
     reported: set[tuple[str, str, str | None]] = set()
+    nested = _NESTED.get()
+    nested_incomplete_reported = False
 
     def report(code: str, issue: _UnsupportedOperation, message: str) -> None:
         key = (code, issue.pointer, issue.reference_uri)
@@ -4604,9 +5054,44 @@ def _response_expectations(
                     f"Response schema reference was not resolved ({issue.code}): {issue}",
                 )
                 continue
+            nested_references = None
+            if nested is not None:
+                nested_references, closure, note = _nested_references_for(
+                    nested, raw, final_pointer, chain
+                )
+                if closure is not None:
+                    # Every failure the traversal reached is reported, whatever the
+                    # retained metadata allowance was.
+                    for failure in closure.issues:
+                        report(
+                            _RESPONSE_SCHEMA_CODE,
+                            _UnsupportedOperation(
+                                failure.code,
+                                failure.message,
+                                failure.pointer,
+                                failure.reference_uri,
+                            ),
+                            "Response schema reference was not resolved "
+                            f"({failure.code}): {failure.message}",
+                        )
+                if note is not None and not nested_incomplete_reported:
+                    # One diagnostic per endpoint: the first incomplete snapshot.
+                    nested_incomplete_reported = True
+                    reason, note_pointer, note_uri = note
+                    report(
+                        _NESTED_INCOMPLETE_CODE,
+                        _UnsupportedOperation(
+                            _NESTED_INCOMPLETE_CODE, "", note_pointer, note_uri
+                        ),
+                        "Nested response schema references were not fully indexed "
+                        f"({reason}); the declared and the resolved schema are unchanged.",
+                    )
             # Schema detaches a copy of the component data on construction.
             resolved_schemas[media_type] = ResolvedResponseSchema(
-                reference_chain=chain, pointer=final_pointer, resolved=Schema(raw=raw)
+                reference_chain=chain,
+                pointer=final_pointer,
+                resolved=Schema(raw=raw),
+                nested_references=nested_references,
             )
 
         headers: list[ResponseHeaderExpectation] = []
@@ -4926,6 +5411,8 @@ def _follow_schema_reference(
     *,
     charge: bool = True,
     on_hop: Callable[[], None] | None = None,
+    on_attempt: Callable[[], None] | None = None,
+    child_pointer: Callable[[str, str], str] | None = None,
 ) -> tuple[Any, str, tuple[str, ...]]:
     """Follow local #/components/schemas references to a non-reference schema.
 
@@ -4933,12 +5420,19 @@ def _follow_schema_reference(
     followed, in order. A schema without $ref is returned unchanged. Only
     annotation keywords may sit next to $ref. Each hop is charged to the expansion
     budget unless `charge` is false; `on_hop`, when given, is called once for every
-    target that is found.
+    target that is found. `on_attempt`, when given, is called first in every
+    iteration, before any check or lookup, so failed lookups and cycle checks are
+    counted too; it may raise to refuse the attempt. `child_pointer`, when given,
+    builds the pointer of a sibling keyword from the pointer of its holder; the
+    default is `_child`, which strips a trailing slash (nested response resolution
+    passes an RFC 6901 builder that keeps empty property names).
     """
     followed: list[str] = []
     components = _SCHEMA_COMPONENTS.get()
     current_pointer = pointer
     while (uri := _reference_uri(raw)) is not None:
+        if on_attempt is not None:
+            on_attempt()
         if uri in followed:
             raise _UnsupportedOperation(
                 "unsupported_schema_reference", "Schema reference cycle.", current_pointer, uri
@@ -4955,7 +5449,7 @@ def _follow_schema_reference(
             raise _UnsupportedOperation(
                 "unsupported_schema_reference_siblings",
                 "Only description, title, summary and x- keywords are supported next to $ref.",
-                _child(current_pointer, siblings[0]),
+                (child_pointer or _child)(current_pointer, siblings[0]),
                 uri,
             )
         segment = uri[len(_SCHEMA_REFERENCE_PREFIX) :]
