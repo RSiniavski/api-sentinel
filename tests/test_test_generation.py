@@ -19752,8 +19752,6 @@ def test_supported_spellings_of_json_media_types_are_selected(key: str) -> None:
         "application/jsön",
         "application/jſon",
         "application/json; charſet=utf-8",
-        "application/problem+json",
-        "application/vnd.example+json",
         "application/*",
         "application/",
         "/json",
@@ -21166,3 +21164,438 @@ def test_contradiction_diagnostics_are_deterministic_and_ordered_by_endpoint() -
         ("/b", "contradictory_schema_constraints"),
         ("/a", "schema_generation_limit_exceeded"),
     ]
+
+
+# --- Step 8.43: JSON structured syntax suffix (+json) request media types -----------
+
+VND_API_JSON = "application/vnd.api+json"
+PROBLEM_JSON = "application/problem+json"
+HAL_JSON = "application/hal+json"
+PROBLEM_CHARSET_JSON = "application/problem+json; charset=utf-8"
+
+
+def schema_pointer_of(key: str) -> str:
+    return f"{CONTENT_POINTER}/{key.replace('/', '~1')}/schema"
+
+
+@BOTH_VERSIONS
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("key", [VND_API_JSON, PROBLEM_JSON, HAL_JSON])
+def test_a_plus_json_media_type_generates_the_same_cases_as_plain_json(
+    key: str, required: bool, version: str
+) -> None:
+    plain = media_suite(media_body({PLAIN_JSON: RICH_SCHEMA}, required=required), version=version)
+    suite = media_suite(media_body({key: RICH_SCHEMA}, required=required), version=version)
+
+    assert diagnostic_summary(suite) == []
+    assert body_labels(suite) == {key}
+    assert len(suite.cases) == len(plain.cases) > 10
+    assert [case.case_id for case in suite.cases] == [case.case_id for case in plain.cases]
+    assert [case.category for case in suite.cases] == [case.category for case in plain.cases]
+    assert [case.violated_constraint for case in suite.cases] == [
+        case.violated_constraint for case in plain.cases
+    ]
+    assert [case.affected_property for case in suite.cases] == [
+        case.affected_property for case in plain.cases
+    ]
+    assert body_values(suite) == body_values(plain)
+    assert all(
+        case.request_body.media_type == key for case in suite.cases if case.request_body is not None
+    )
+    assert any(case.request_body is not None for case in suite.cases)
+    assert suite.cases[0].provenance[-1] == schema_pointer_of(key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "Application/Vnd.API+JSON",
+        "APPLICATION/PROBLEM+JSON",
+        "application/hal+json;charset=utf-8",
+        " application/hal+json ; charset = \"UTF-8\" ",
+        "application/vnd.api+json; Charset=Utf-8",
+        "application/problem+json;\tcharset=utf-8",
+        "application/vnd.a-b_c.d+json",
+        "application/x+json",
+    ],
+)
+def test_supported_spellings_of_plus_json_media_types_are_selected_verbatim(key: str) -> None:
+    suite = media_suite(media_body({key: SCHEMA_A}, required=True))
+
+    assert diagnostic_summary(suite) == []
+    assert body_labels(suite) == {key}
+    assert suite.cases[0].request_body is not None
+    assert suite.cases[0].request_body.value == {"a": 1}
+
+
+def test_a_plus_json_type_with_another_top_level_type_is_concrete_and_supported() -> None:
+    suite = media_suite(media_body({"text/vnd.example+json": SCHEMA_A}, required=True))
+
+    assert diagnostic_summary(suite) == []
+    assert body_labels(suite) == {"text/vnd.example+json"}
+
+
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "application/problem+json; charset=iso-8859-1",
+        "application/problem+json; charset=utf8",
+        "application/problem+json; charset=utf-16",
+        "application/vnd.api+json; profile=\"https://example.com/p\"",
+        "application/vnd.api+json; ext=bulk",
+        "application/problem+json; charset=utf-8; profile=x",
+        "application/problem+json; charset=utf-8;",
+        "application/problem+json;",
+        "application/problem+json; charset",
+        "application/problem+json; charset=",
+        "application/problem+json;; charset=utf-8",
+        'application/problem+json; charset="utf-8',
+        "application/problem+json; xcharset=utf-8",
+    ],
+)
+def test_plus_json_media_types_with_unsupported_parameters_stay_unsupported(
+    key: str, required: bool
+) -> None:
+    suite = media_suite(media_body({key: SCHEMA_A}, required=required))
+
+    assert diagnostic_summary(suite) == [("unsupported_request_media_type", CONTENT_POINTER)]
+    assert all(case.request_body is None for case in suite.cases)
+
+
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "*/*+json",
+        "application/*+json",
+        "application/*+json; charset=utf-8",
+        "*/x+json",
+        "*+json",
+        "*/json",
+        "application/*",
+        "*/*",
+        "application/+json",
+        "application/ +json",
+        "application/vnd. api+json",
+        "application/json+",
+        "application/x+jsonx",
+        "application/x+jsonl",
+        "application/x+json+xml",
+        "application/x+xml",
+        "application/vnd+json/extra",
+        "/x+json",
+        "x+json",
+        "+json",
+        "application/vnd.\u017f+json",
+        "application/vnd.\u212a+json",
+        "application/vnd.api+js\u00f6n",
+        "application/vnd.api+json\u00a0",
+    ],
+)
+def test_wildcards_and_malformed_suffix_keys_are_not_concrete_json_media_types(
+    key: str, required: bool
+) -> None:
+    suite = media_suite(media_body({key: SCHEMA_A}, required=required))
+
+    assert diagnostic_summary(suite) == [("unsupported_request_media_type", CONTENT_POINTER)]
+    assert all(case.request_body is None for case in suite.cases)
+
+
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize(
+    "key",
+    [
+        "application/vnd.x*y+json",
+        "application/vnd.*x+json",
+        "application/vnd.x*+json",
+        "application/**x+json",
+        "x*y/z+json",
+        "Application/VND.X*Y+JSON",
+        "application/vnd.x*y+json; charset=utf-8",
+    ],
+)
+def test_a_star_inside_a_concrete_token_is_not_a_wildcard(key: str, required: bool) -> None:
+    plain = media_suite(media_body({PLAIN_JSON: RICH_SCHEMA}, required=required))
+    suite = media_suite(media_body({key: RICH_SCHEMA}, required=required))
+
+    assert diagnostic_summary(suite) == []
+    assert body_labels(suite) == {key}
+    assert [case.case_id for case in suite.cases] == [case.case_id for case in plain.cases]
+    assert body_values(suite) == body_values(plain)
+
+
+def test_a_wildcard_range_is_ignored_next_to_a_concrete_type_containing_a_star() -> None:
+    concrete = "application/vnd.x*y+json"
+    suite = media_suite(
+        media_body(
+            {"application/*+json": SCHEMA_B, "*/*+json": SCHEMA_B, concrete: SCHEMA_A}, required=True
+        )
+    )
+
+    assert body_labels(suite) == {concrete}
+    assert diagnostic_summary(suite) == [
+        (IGNORED_CODE, ignored_pointer("*/*+json")),
+        (IGNORED_CODE, ignored_pointer("application/*+json")),
+    ]
+    assert suite.cases[0].request_body is not None
+    assert suite.cases[0].request_body.value == {"a": 1}
+
+
+def test_concrete_types_with_a_star_follow_the_same_priority_and_ambiguity_rules() -> None:
+    star, other = "application/vnd.x*y+json", "application/vnd.a*b+json"
+    ambiguous = media_suite(media_body({star: SCHEMA_A, other: SCHEMA_B}, required=True))
+    assert diagnostic_summary(ambiguous) == [("ambiguous_request_media_type", CONTENT_POINTER)]
+
+    plain_wins = media_suite(media_body({star: SCHEMA_B, PLAIN_JSON: SCHEMA_A}, required=True))
+    assert body_labels(plain_wins) == {PLAIN_JSON}
+
+    plain_plus_json_wins = media_suite(
+        media_body({f"{star}; charset=utf-8": SCHEMA_B, other: SCHEMA_A}, required=True)
+    )
+    assert body_labels(plain_plus_json_wins) == {other}
+
+
+def test_a_wildcard_next_to_a_plus_json_type_is_ignored_not_selected() -> None:
+    suite = media_suite(
+        media_body({"*/*": SCHEMA_B, "application/*": SCHEMA_B, PROBLEM_JSON: SCHEMA_A}, required=True)
+    )
+
+    assert body_labels(suite) == {PROBLEM_JSON}
+    assert diagnostic_summary(suite) == [
+        (IGNORED_CODE, ignored_pointer("*/*")),
+        (IGNORED_CODE, ignored_pointer("application/*")),
+    ]
+    assert suite.cases[0].request_body is not None
+    assert suite.cases[0].request_body.value == {"a": 1}
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_unsupported_media_types_next_to_a_plus_json_type_are_ignored(required: bool) -> None:
+    suite = media_suite(
+        media_body({"application/xml": SCHEMA_B, "text/plain": SCHEMA_B, VND_API_JSON: SCHEMA_A}, required=required)
+    )
+
+    assert body_labels(suite) == {VND_API_JSON}
+    assert diagnostic_summary(suite) == [
+        (IGNORED_CODE, ignored_pointer("application/xml")),
+        (IGNORED_CODE, ignored_pointer("text/plain")),
+    ]
+    assert suite.cases[0].request_body is not None
+    assert suite.cases[0].request_body.value == {"a": 1}
+
+
+def test_plain_json_wins_over_plus_json_with_a_different_schema() -> None:
+    suite = media_suite(media_body({PROBLEM_JSON: SCHEMA_B, PLAIN_JSON: SCHEMA_A}, required=True))
+
+    assert body_labels(suite) == {PLAIN_JSON}
+    assert suite.cases[0].request_body is not None
+    assert suite.cases[0].request_body.value == {"a": 1}
+    assert [(d.code, d.source_pointer) for d in suite.diagnostics] == [
+        (IGNORED_CODE, ignored_pointer(PROBLEM_JSON))
+    ]
+    assert suite.diagnostics[0].message == (
+        "Request media type 'application/problem+json' was ignored; 'application/json' is generated."
+    )
+
+
+def test_charset_json_wins_over_plus_json() -> None:
+    suite = media_suite(
+        media_body({HAL_JSON: SCHEMA_B, PROBLEM_CHARSET_JSON: SCHEMA_B, CHARSET_JSON: SCHEMA_A}, required=True)
+    )
+
+    assert body_labels(suite) == {CHARSET_JSON}
+    assert diagnostic_summary(suite) == [
+        (IGNORED_CODE, ignored_pointer(HAL_JSON)),
+        (IGNORED_CODE, ignored_pointer(PROBLEM_CHARSET_JSON)),
+    ]
+
+
+def test_plus_json_without_parameters_wins_over_plus_json_with_charset() -> None:
+    suite = media_suite(media_body({PROBLEM_CHARSET_JSON: SCHEMA_B, VND_API_JSON: SCHEMA_A}, required=True))
+
+    assert body_labels(suite) == {VND_API_JSON}
+    assert diagnostic_summary(suite) == [(IGNORED_CODE, ignored_pointer(PROBLEM_CHARSET_JSON))]
+    assert suite.cases[0].request_body is not None
+    assert suite.cases[0].request_body.value == {"a": 1}
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_a_plus_json_charset_variant_alone_is_selected(required: bool) -> None:
+    suite = media_suite(media_body({PROBLEM_CHARSET_JSON: SCHEMA_A}, required=required))
+
+    assert diagnostic_summary(suite) == []
+    assert body_labels(suite) == {PROBLEM_CHARSET_JSON}
+    assert suite.cases[0].provenance[-1] == schema_pointer_of(PROBLEM_CHARSET_JSON)
+
+
+def test_the_selected_media_type_does_not_depend_on_the_declaration_order() -> None:
+    import itertools
+
+    keys = (PLAIN_JSON, CHARSET_JSON, VND_API_JSON, PROBLEM_CHARSET_JSON)
+    expected_by_winner = {
+        keys[0]: keys[1:],
+        keys[1]: keys[2:],
+        keys[2]: keys[3:],
+        keys[3]: (),
+    }
+    for winner, losers in expected_by_winner.items():
+        declared = [winner, *losers]
+        results = []
+        for order in itertools.permutations(declared):
+            content = {key: (SCHEMA_A if key == winner else SCHEMA_B) for key in order}
+            suite = media_suite(media_body(content, required=True))
+            results.append(
+                (
+                    body_labels(suite),
+                    body_values(suite),
+                    [(d.code, d.source_pointer, d.message) for d in suite.diagnostics],
+                )
+            )
+
+        assert all(result == results[0] for result in results)
+        assert results[0][0] == {winner}
+        assert results[0][1][0] == {"a": 1}
+        assert [d[1] for d in results[0][2]] == [ignored_pointer(key) for key in sorted(losers)]
+
+
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize(
+    "keys",
+    [
+        (VND_API_JSON, PROBLEM_JSON),
+        (PROBLEM_JSON, "Application/Problem+JSON"),
+        (PROBLEM_CHARSET_JSON, "application/hal+json;charset=UTF-8"),
+        (HAL_JSON, VND_API_JSON, PROBLEM_JSON),
+    ],
+)
+def test_several_plus_json_candidates_of_the_winning_priority_are_ambiguous(
+    required: bool, keys: tuple[str, ...]
+) -> None:
+    content = {key: (SCHEMA_A if index % 2 == 0 else SCHEMA_B) for index, key in enumerate(keys)}
+    forward = media_suite(media_body(content, required=required))
+    backward = media_suite(media_body(dict(reversed(list(content.items()))), required=required))
+
+    for suite in (forward, backward):
+        assert diagnostic_summary(suite) == [("ambiguous_request_media_type", CONTENT_POINTER)]
+        assert all(repr(key) in suite.diagnostics[0].message for key in keys)
+        assert all(case.request_body is None for case in suite.cases)
+    assert forward.diagnostics[0].message == backward.diagnostics[0].message
+    if required:
+        assert forward.cases == ()
+    else:
+        assert len(forward.cases) == 2
+
+
+def test_ambiguity_among_plus_json_types_is_decided_at_the_winning_priority_only() -> None:
+    suite = media_suite(
+        media_body(
+            {VND_API_JSON: SCHEMA_A, PROBLEM_JSON: SCHEMA_B, PROBLEM_CHARSET_JSON: SCHEMA_B}, required=True
+        )
+    )
+    assert diagnostic_summary(suite) == [("ambiguous_request_media_type", CONTENT_POINTER)]
+    assert "'application/problem+json; charset=utf-8'" not in suite.diagnostics[0].message
+
+    with_plain = media_suite(
+        media_body({VND_API_JSON: SCHEMA_B, PROBLEM_JSON: SCHEMA_B, PLAIN_JSON: SCHEMA_A}, required=True)
+    )
+    assert body_labels(with_plain) == {PLAIN_JSON}
+    assert diagnostic_summary(with_plain) == [
+        (IGNORED_CODE, ignored_pointer(PROBLEM_JSON)),
+        (IGNORED_CODE, ignored_pointer(VND_API_JSON)),
+    ]
+
+    with_one_unparameterized = media_suite(
+        media_body({PROBLEM_CHARSET_JSON: SCHEMA_B, "application/x+json; charset=UTF-8": SCHEMA_B, HAL_JSON: SCHEMA_A}, required=True)
+    )
+    assert body_labels(with_one_unparameterized) == {HAL_JSON}
+
+
+@BOTH_VERSIONS
+@pytest.mark.parametrize("required", [True, False])
+def test_every_generation_step_uses_the_selected_plus_json_declaration(
+    version: str, required: bool
+) -> None:
+    plain = media_suite(media_body({PLAIN_JSON: RICH_SCHEMA}, required=required), version=version)
+    selected = media_suite(
+        media_body({VND_API_JSON: RICH_SCHEMA, "application/xml": SCHEMA_B}, required=required),
+        version=version,
+    )
+
+    assert [case.case_id for case in selected.cases] == [case.case_id for case in plain.cases]
+    assert body_values(selected) == body_values(plain)
+    assert body_labels(selected) == {VND_API_JSON}
+    assert all(
+        "b" not in case.request_body.value  # type: ignore[operator]
+        for case in selected.cases
+        if case.request_body is not None
+    )
+    assert diagnostic_summary(selected) == [(IGNORED_CODE, ignored_pointer("application/xml"))]
+    constraints = {case.violated_constraint for case in selected.cases}
+    assert {"required_property", "minimum", "maxLength", "maxItems"} <= constraints
+
+
+@BOTH_VERSIONS
+def test_a_plus_json_declaration_resolves_its_own_schema_reference(version: str) -> None:
+    schemas = {"Alpha": SCHEMA_A, "Beta": SCHEMA_B}
+    suite = media_suite(
+        media_body(
+            {HAL_JSON: {"$ref": "#/components/schemas/Alpha"}, "application/xml": {"$ref": "#/components/schemas/Beta"}},
+            required=True,
+        ),
+        version=version,
+        schemas=schemas,
+    )
+
+    assert suite.cases[0].request_body is not None
+    assert suite.cases[0].request_body.media_type == HAL_JSON
+    assert suite.cases[0].request_body.value == {"a": 1}
+    assert "/components/schemas/Alpha" in " ".join(suite.cases[0].provenance)
+    assert "/components/schemas/Beta" not in " ".join(suite.cases[0].provenance)
+
+
+def test_a_referenced_request_body_selects_a_plus_json_declaration() -> None:
+    suite = media_suite(
+        request_body_reference("Shared"),
+        request_bodies={"Shared": media_body({PROBLEM_JSON: SCHEMA_A, "application/xml": SCHEMA_B}, required=True)},
+    )
+
+    assert body_labels(suite) == {PROBLEM_JSON}
+    assert diagnostic_summary(suite) == [
+        (IGNORED_CODE, "/components/requestBodies/Shared/content/application~1xml")
+    ]
+    assert suite.cases[0].provenance[-1] == (
+        "/components/requestBodies/Shared/content/application~1problem+json/schema"
+    )
+
+
+def test_encoding_on_a_selected_plus_json_declaration_is_unsupported() -> None:
+    suite = media_suite(
+        media_body({PROBLEM_JSON: SCHEMA_A}, required=False, encoding={PROBLEM_JSON: {"a": {}}})
+    )
+
+    assert [item.code for item in suite.diagnostics] == ["unsupported_request_encoding"]
+    assert suite.diagnostics[0].source_pointer == f"{CONTENT_POINTER}/application~1problem+json/encoding"
+    assert all(case.request_body is None for case in suite.cases)
+
+
+def test_encoding_on_a_non_selected_plus_json_declaration_is_not_reported() -> None:
+    suite = media_suite(
+        media_body(
+            {PLAIN_JSON: SCHEMA_A, VND_API_JSON: SCHEMA_B},
+            required=True,
+            encoding={VND_API_JSON: {"b": {"contentType": "text/plain"}}},
+        )
+    )
+
+    assert diagnostic_summary(suite) == [(IGNORED_CODE, ignored_pointer(VND_API_JSON))]
+    assert body_labels(suite) == {PLAIN_JSON}
+
+
+def test_the_unsupported_media_type_message_names_the_supported_types() -> None:
+    suite = media_suite(media_body({"application/xml": SCHEMA_A}, required=True))
+
+    assert suite.diagnostics[0].message == (
+        "No supported request media type is declared; this stage supports "
+        "'application/json', 'application/json; charset=utf-8' and concrete '+json' media types."
+    )

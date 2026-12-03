@@ -3952,18 +3952,59 @@ class _RequestMediaSelection(NamedTuple):
     ambiguous: tuple[str, ...]
 
 
-def _json_media_type_rank(key: str) -> int | None:
-    """0 for plain `application/json`, 1 for `application/json; charset=utf-8`.
+_MEDIA_TYPE_TOKEN_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyz0123456789!#$%&'*+-.^_`|~"
+)
+_JSON_SUFFIX = "+json"
 
-    Type, parameter name and value are case-insensitive, spaces and tabs around
-    `;` and `=` are ignored and the value may be quoted. Any other parameter,
-    charset, suffix type, wildcard, or malformed key is not supported (None).
+
+def _is_json_suffix_media_type(essence: str) -> bool:
+    """True for a concrete `type/subtype+json` essence (already lower-cased).
+
+    Both names must be non-empty RFC 7230 tokens (the full `tchar` set, which
+    includes `*`), so a second `/`, a space or any non-ASCII character is
+    rejected, and the subtype needs a non-empty name before the final `+json`.
+    Plain `json` has no suffix. A wildcard range is not concrete: a type that is
+    exactly `*` (`*/*+json`) or a name before `+json` that is exactly `*`
+    (`application/*+json`) is rejected. A `*` inside a longer name
+    (`application/vnd.x*y+json`) is an ordinary token character.
+    """
+    media_type, separator, subtype = essence.partition("/")
+    return (
+        bool(separator)
+        and bool(media_type)
+        and len(subtype) > len(_JSON_SUFFIX)
+        and subtype.endswith(_JSON_SUFFIX)
+        and media_type != "*"
+        and subtype[: -len(_JSON_SUFFIX)] != "*"
+        and set(media_type) <= _MEDIA_TYPE_TOKEN_CHARACTERS
+        and set(subtype) <= _MEDIA_TYPE_TOKEN_CHARACTERS
+    )
+
+
+def _json_media_type_rank(key: str) -> int | None:
+    """The priority of a supported JSON request media type key (lower wins).
+
+    0 plain `application/json`, 1 `application/json; charset=utf-8`, 2 a
+    concrete `+json` type without parameters, 3 a `+json` type with
+    `charset=utf-8`.
+
+    Type, subtype, parameter name and value are case-insensitive, spaces and
+    tabs around `;` and `=` are ignored and the value may be quoted. Any other
+    parameter, charset, wildcard, non-JSON type, or malformed key is not
+    supported (None).
     """
     essence, *parameters = key.split(";")
-    if essence.strip(" \t").lower() != _PLAIN_JSON_MEDIA_TYPE:
+    stripped = essence.strip(" \t")
+    essence = stripped.lower()
+    if essence == _PLAIN_JSON_MEDIA_TYPE:
+        rank = 0
+    elif stripped.isascii() and _is_json_suffix_media_type(essence):
+        rank = 2
+    else:
         return None
     if not parameters:
-        return 0
+        return rank
     if len(parameters) != 1:
         return None
     name, separator, value = parameters[0].partition("=")
@@ -3972,7 +4013,7 @@ def _json_media_type_rank(key: str) -> int | None:
     value = value.strip(" \t")
     if len(value) >= 2 and value[0] == value[-1] == '"':
         value = value[1:-1]
-    return 1 if value.lower() == "utf-8" else None
+    return rank + 1 if value.lower() == "utf-8" else None
 
 
 def _select_request_media_type(
@@ -3981,18 +4022,19 @@ def _select_request_media_type(
     """Select the one request media type every generation step works on.
 
     A single plain `application/json` declaration wins; otherwise a single
-    `application/json; charset=utf-8` one. Several candidates of the winning
-    priority are ambiguous and nothing is selected. The result depends only on
-    the declared keys, never on their order.
+    `application/json; charset=utf-8` one, otherwise a single `+json` one without
+    parameters, otherwise a single `+json` one with `charset=utf-8`. Several
+    candidates of the winning priority are ambiguous and nothing is selected. The
+    result depends only on the declared keys, never on their order.
     """
     content_pointer = _child(body_pointer, "content")
     keys = sorted(request_body.content)
-    ranked: dict[int, list[str]] = {0: [], 1: []}
+    ranked: dict[int, list[str]] = {0: [], 1: [], 2: [], 3: []}
     for key in keys:
         rank = _json_media_type_rank(key)
         if rank is not None:
             ranked[rank].append(key)
-    candidates = ranked[0] or ranked[1]
+    candidates = ranked[0] or ranked[1] or ranked[2] or ranked[3]
     if len(candidates) != 1:
         return _RequestMediaSelection(
             None, None, content_pointer, content_pointer, (), tuple(candidates)
@@ -4042,7 +4084,8 @@ def _generate_body(
         raise _UnsupportedOperation(
             "unsupported_request_media_type",
             "No supported request media type is declared; this stage supports "
-            f"{_PLAIN_JSON_MEDIA_TYPE!r} and {_CHARSET_JSON_MEDIA_TYPE!r}.",
+            f"{_PLAIN_JSON_MEDIA_TYPE!r}, {_CHARSET_JSON_MEDIA_TYPE!r} and concrete "
+            f"'{_JSON_SUFFIX}' media types.",
             selection.content_pointer,
         )
     for ignored_key in selection.ignored:
