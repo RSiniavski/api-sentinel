@@ -94,7 +94,8 @@ class NestedResponseReferences(GeneratedModel):
 
 
 class ResolvedResponseSchema(GeneratedModel):
-    """A response schema whose top-level local reference chain was followed.
+    """A response or response header schema whose top-level local reference chain
+    was followed.
 
     `resolved` is a detached copy of the final component schema; references
     nested inside it are not resolved and stay unchanged. `nested_references`
@@ -102,6 +103,8 @@ class ResolvedResponseSchema(GeneratedModel):
     metadata allowance was left); otherwise it is an object (see
     NestedResponseReferences). A None value is serialized as an explicit
     `null` (25 bytes in compact JSON); that cost is not part of any budget.
+    A response header schema snapshot never indexes its nested references (Step
+    8.44), so its `nested_references` is always None.
     """
 
     reference_chain: tuple[str, ...]
@@ -116,6 +119,13 @@ class ResponseHeaderExpectation(GeneratedModel):
 
     Only the fields listed here are retained. `style` and `explode` are kept
     only when declared; no default is applied and no serialization is implied.
+
+    `header_schema` and `content_schemas` are always the schemas as declared,
+    including any `$ref`. The two `resolved_*` fields (Step 8.44) are separate
+    snapshots, present only for a schema whose top-level local `#/components/schemas/`
+    reference chain was followed successfully; references nested inside a snapshot
+    stay unresolved and are not indexed. They are declared last so that the order
+    of the existing serialized fields is unchanged.
     """
 
     name: str
@@ -129,6 +139,10 @@ class ResponseHeaderExpectation(GeneratedModel):
     style: str | None = None
     explode: bool | None = None
     extensions: dict[str, JsonValue] = Field(default_factory=dict)
+    # Snapshot of `header_schema` when its top-level `$ref` chain was resolved.
+    resolved_header_schema: ResolvedResponseSchema | None = None
+    # Media type to snapshot of `content_schemas`, only for resolved references.
+    resolved_content_schemas: dict[str, ResolvedResponseSchema] = Field(default_factory=dict)
 
 
 class LinkRequestBody(GeneratedModel):

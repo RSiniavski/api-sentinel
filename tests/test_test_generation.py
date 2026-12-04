@@ -15157,7 +15157,8 @@ def test_inline_response_headers_keep_the_approved_metadata_in_name_order() -> N
                     "X-Alpha": {"schema": {"type": "string"}},
                 }
             )
-        }
+        },
+        components_with(schemas={"Rate": {"type": "integer"}}),
     )
 
     headers = baseline_expectation(suite).headers
@@ -15170,10 +15171,15 @@ def test_inline_response_headers_keep_the_approved_metadata_in_name_order() -> N
         description="Remaining",
         required=True,
         deprecated=True,
-        # A header schema is kept as declared; it is not resolved.
+        # The declared schema is kept unchanged; the resolved snapshot is separate.
         header_schema=Schema(raw={"$ref": "#/components/schemas/Rate"}),
         style="simple",
         explode=False,
+        resolved_header_schema=ResolvedResponseSchema(
+            reference_chain=("#/components/schemas/Rate",),
+            pointer="/components/schemas/Rate",
+            resolved=Schema(raw={"type": "integer"}),
+        ),
     )
     assert suite.diagnostics == ()
 
@@ -21599,3 +21605,571 @@ def test_the_unsupported_media_type_message_names_the_supported_types() -> None:
         "No supported request media type is declared; this stage supports "
         "'application/json', 'application/json; charset=utf-8' and concrete '+json' media types."
     )
+
+
+# --- Step 8.44: response header schema reference resolution -------------------------
+
+RATE_URI = "#/components/schemas/Rate"
+RATE_RAW: dict[str, object] = {"type": "integer", "minimum": 1}
+HEADERS_POINTER = f"{RESPONSES_POINTER}/200/headers"
+BOTH_OPENAPI_VERSIONS = pytest.mark.parametrize("version", ["3.0.3", "3.1.1"])
+
+
+def rate_snapshot(*chain: str, pointer: str = "/components/schemas/Rate", raw: object = None):  # type: ignore[no-untyped-def]
+    return ResolvedResponseSchema(
+        reference_chain=chain or (RATE_URI,),
+        pointer=pointer,
+        resolved=Schema(raw=RATE_RAW if raw is None else raw),  # type: ignore[arg-type]
+    )
+
+
+def header_suite(
+    headers: dict[str, object],
+    *,
+    schemas: dict[str, object] | None = None,
+    other: dict[str, dict[str, object]] | None = None,
+    version: str = "3.1.1",
+) -> GeneratedTestSuite:
+    return response_suite(
+        {"200": header_response(headers)},
+        components_with(schemas={"Rate": RATE_RAW} if schemas is None else schemas, other=other),
+        version=version,
+    )
+
+
+@BOTH_OPENAPI_VERSIONS
+def test_header_schema_reference_is_resolved_into_a_separate_snapshot(version: str) -> None:
+    declared = {"$ref": RATE_URI}
+    suite = header_suite({"X-Rate": {"schema": declared}}, version=version)
+
+    [header] = baseline_expectation(suite).headers
+    assert suite.diagnostics == ()
+    assert header.header_schema == Schema(raw=declared)
+    assert header.resolved_header_schema == rate_snapshot()
+    assert header.resolved_header_schema.nested_references is None  # type: ignore[union-attr]
+    assert header.content_schemas is None
+    assert header.resolved_content_schemas == {}
+
+
+@BOTH_OPENAPI_VERSIONS
+def test_header_content_schema_reference_is_resolved_into_a_separate_snapshot(
+    version: str,
+) -> None:
+    declared = {"text/plain": {"schema": {"$ref": RATE_URI}}}
+    suite = header_suite({"X-Rate": {"content": declared}}, version=version)
+
+    [header] = baseline_expectation(suite).headers
+    assert suite.diagnostics == ()
+    assert header.content_schemas == {"text/plain": Schema(raw={"$ref": RATE_URI})}
+    assert header.resolved_content_schemas == {"text/plain": rate_snapshot()}
+    assert header.header_schema is None
+    assert header.resolved_header_schema is None
+
+
+def test_header_content_without_a_schema_or_with_an_inline_schema_gets_no_snapshot() -> None:
+    suite = header_suite(
+        {
+            "X-Empty": {"content": {"text/plain": {}}},
+            "X-Inline": {"content": {JSON_MEDIA: {"schema": {"type": "string"}}}},
+            "X-Plain": {"schema": {"type": "string"}},
+        }
+    )
+
+    headers = baseline_expectation(suite).headers
+    assert [header.name for header in headers] == ["X-Empty", "X-Inline", "X-Plain"]
+    assert all(header.resolved_header_schema is None for header in headers)
+    assert all(header.resolved_content_schemas == {} for header in headers)
+    assert headers[0].content_schemas == {"text/plain": None}
+    assert suite.diagnostics == ()
+
+
+@BOTH_OPENAPI_VERSIONS
+def test_header_schema_alias_chain_is_followed_hop_by_hop(version: str) -> None:
+    schemas = {
+        "A": {"$ref": "#/components/schemas/B"},
+        "B": {"$ref": RATE_URI},
+        "Rate": RATE_RAW,
+    }
+    suite = header_suite(
+        {
+            "X-Direct": {"schema": {"$ref": "#/components/schemas/A"}},
+            "X-Content": {"content": {JSON_MEDIA: {"schema": {"$ref": "#/components/schemas/A"}}}},
+        },
+        schemas=schemas,
+        version=version,
+    )
+
+    expected = rate_snapshot("#/components/schemas/A", "#/components/schemas/B", RATE_URI)
+    content, direct = baseline_expectation(suite).headers
+    assert (content.name, direct.name) == ("X-Content", "X-Direct")
+    assert direct.resolved_header_schema == expected
+    assert content.resolved_content_schemas == {JSON_MEDIA: expected}
+    assert direct.header_schema == Schema(raw={"$ref": "#/components/schemas/A"})
+    assert suite.diagnostics == ()
+
+
+@BOTH_OPENAPI_VERSIONS
+def test_annotation_siblings_next_to_a_header_schema_reference_are_supported(
+    version: str,
+) -> None:
+    declared = {"$ref": RATE_URI, "description": "d", "title": "t", "summary": "s", "x-note": 1}
+    suite = header_suite({"X-Rate": {"schema": declared}}, version=version)
+
+    [header] = baseline_expectation(suite).headers
+    assert suite.diagnostics == ()
+    assert header.header_schema == Schema(raw=declared)
+    assert header.resolved_header_schema == rate_snapshot()
+
+
+def test_a_referenced_header_resolves_its_schema_and_keeps_both_reference_chains() -> None:
+    suite = header_suite(
+        {"X-Rate": LocalReference(uri="#/components/headers/Rate")},
+        other={"headers": {"Rate": {"schema": {"$ref": RATE_URI}}}},
+    )
+
+    [header] = baseline_expectation(suite).headers
+    assert header.reference_chain == ("#/components/headers/Rate",)
+    assert header.header_schema == Schema(raw={"$ref": RATE_URI})
+    assert header.resolved_header_schema == rate_snapshot()
+
+
+def test_nested_references_in_a_header_snapshot_stay_unresolved_and_unindexed() -> None:
+    item = {"type": "object", "properties": {"rate": {"$ref": RATE_URI}, "gone": {"$ref": "#/components/schemas/Gone"}}}
+    suite = header_suite(
+        {"X-Item": {"schema": {"$ref": "#/components/schemas/Item"}}},
+        schemas={"Item": item, "Rate": RATE_RAW},
+    )
+
+    [header] = baseline_expectation(suite).headers
+    snapshot = header.resolved_header_schema
+    assert snapshot is not None
+    assert snapshot.resolved == Schema(raw=item)  # nested $ref values are unchanged
+    assert snapshot.nested_references is None
+    # An unresolvable nested reference is not diagnosed in this step.
+    assert suite.diagnostics == ()
+
+
+@pytest.mark.parametrize(
+    ("raw", "schemas", "pointer", "uri", "reason"),
+    [
+        (
+            {"$ref": "#/components/schemas/Nope"},
+            {},
+            "SCHEMA",
+            "#/components/schemas/Nope",
+            "was not found",
+        ),
+        (
+            {"$ref": "#/components/schemas/A"},
+            {"A": {"$ref": "#/components/schemas/Gone"}},
+            "/components/schemas/A",
+            "#/components/schemas/Gone",
+            "was not found",
+        ),
+        (
+            {"$ref": "#/components/schemas/A"},
+            {"A": {"$ref": "#/components/schemas/B"}, "B": {"$ref": "#/components/schemas/A"}},
+            "/components/schemas/B",
+            "#/components/schemas/A",
+            "cycle",
+        ),
+        ({"$ref": "#/components/schemas/Self"}, {"Self": {"$ref": "#/components/schemas/Self"}},
+         "/components/schemas/Self", "#/components/schemas/Self", "cycle"),
+        ({"$ref": "other.yaml#/Item"}, {}, "SCHEMA", "other.yaml#/Item", "references are supported"),
+        (
+            {"$ref": "#/components/parameters/Limit"},
+            {},
+            "SCHEMA",
+            "#/components/parameters/Limit",
+            "references are supported",
+        ),
+        ({"$ref": "#/components/schemas/"}, {}, "SCHEMA", "#/components/schemas/", "references are supported"),
+        ({"$ref": "#/components/schemas/a/b"}, {}, "SCHEMA", "#/components/schemas/a/b", "references are supported"),
+        ({"$ref": "https://example.com/s.json"}, {}, "SCHEMA", "https://example.com/s.json", "references are supported"),
+        ({"$ref": "#/$defs/Rate"}, {}, "SCHEMA", "#/$defs/Rate", "references are supported"),
+        (
+            {"$ref": RATE_URI, "type": "string"},
+            {"Rate": RATE_RAW},
+            "SCHEMA/type",
+            RATE_URI,
+            "unsupported_schema_reference_siblings",
+        ),
+        (
+            {"$ref": RATE_URI, "nullable": True, "description": "ok"},
+            {"Rate": RATE_RAW},
+            "SCHEMA/nullable",
+            RATE_URI,
+            "unsupported_schema_reference_siblings",
+        ),
+    ],
+)
+@pytest.mark.parametrize("in_content", [False, True])
+@BOTH_OPENAPI_VERSIONS
+def test_unusable_header_schema_reference_is_diagnosed_and_the_header_is_kept(
+    version: str,
+    in_content: bool,
+    raw: dict[str, object],
+    schemas: dict[str, object],
+    pointer: str,
+    uri: str,
+    reason: str,
+) -> None:
+    definition = (
+        {"content": {JSON_MEDIA: {"schema": raw}}} if in_content else {"schema": raw}
+    )
+    base = f"{HEADERS_POINTER}/X-Bad/" + (
+        f"content/application~1json/schema" if in_content else "schema"
+    )
+    suite = header_suite(
+        {"X-Bad": definition, "X-Good": {"schema": {"$ref": RATE_URI}}},
+        schemas={"Rate": RATE_RAW, **schemas},
+        version=version,
+    )
+
+    assert [case.category for case in suite.cases][:1] == ["positive"]
+    [diagnostic] = suite.diagnostics
+    assert diagnostic.code == "unsupported_response_schema_reference"
+    assert diagnostic.endpoint_path == "/items"
+    assert diagnostic.endpoint_method == "get"
+    assert diagnostic.source_pointer == pointer.replace("SCHEMA", base)
+    assert diagnostic.reference_uri == uri
+    assert diagnostic.message.startswith("Response header schema reference was not resolved (")
+    assert reason in diagnostic.message
+    expectation = baseline_expectation(suite)
+    bad, good = expectation.headers
+    assert (bad.name, good.name) == ("X-Bad", "X-Good")
+    # The declared schema is kept as declared and nothing is resolved for it.
+    if in_content:
+        assert bad.content_schemas == {JSON_MEDIA: Schema(raw=raw)}  # type: ignore[arg-type]
+        assert bad.resolved_content_schemas == {}
+        assert bad.header_schema is None
+    else:
+        assert bad.header_schema == Schema(raw=raw)  # type: ignore[arg-type]
+        assert bad.resolved_header_schema is None
+    assert bad.resolved_header_schema is None
+    assert bad.resolved_content_schemas == {}
+    # Another header of the same response is still resolved.
+    assert good.resolved_header_schema == rate_snapshot()
+    assert expectation.status_key == "200"
+
+
+def test_a_failed_header_schema_resolution_keeps_the_response_and_every_case() -> None:
+    query = Parameter(
+        name="q", location="query", required=True,
+        schema=Schema(raw={"type": "string"}), source_scope="operation",
+    )
+    broken = response_suite(
+        {
+            "200": header_response({"X": {"schema": {"$ref": "#/components/schemas/Nope"}}}),
+            "404": schema_response({"type": "string"}),
+        },
+        components_with(),
+        parameters=(query,),
+    )
+    healthy = response_suite(
+        {
+            "200": header_response({"X": {"schema": {"type": "string"}}}),
+            "404": schema_response({"type": "string"}),
+        },
+        components_with(),
+        parameters=(query,),
+    )
+
+    assert len(broken.cases) == len(healthy.cases) > 1
+    assert [case.case_id for case in broken.cases] == [case.case_id for case in healthy.cases]
+    for case in broken.cases:
+        assert [item.status_key for item in case.response_expectations] == ["200", "404"]
+        assert [header.name for header in case.response_expectations[0].headers] == ["X"]
+    assert [item.code for item in broken.diagnostics] == ["unsupported_response_schema_reference"]
+
+
+def count_header_expansions(
+    headers: dict[str, object],
+    schemas: dict[str, object],
+    other: dict[str, dict[str, object]] | None = None,
+) -> int:
+    return count_expansions(
+        make_result(
+            make_endpoint("/items", responses={"200": header_response(headers)}),
+            components=components_with(schemas=schemas, other=other),
+        )
+    )
+
+
+def test_every_followed_header_schema_hop_is_charged_to_the_expansion_budget() -> None:
+    chain = {"A": {"$ref": "#/components/schemas/B"}, "B": {"$ref": RATE_URI}, "Rate": RATE_RAW}
+    ref_a = {"$ref": "#/components/schemas/A"}
+
+    assert count_header_expansions({"X": {"schema": ref_a}}, chain) == 3
+    assert count_header_expansions({"X": {"content": {JSON_MEDIA: {"schema": ref_a}}}}, chain) == 3
+    assert count_header_expansions({"X": {"schema": {"$ref": RATE_URI}}}, chain) == 1
+    assert count_header_expansions({"X": {"schema": {"type": "string"}}}, chain) == 0
+    # A referenced header is charged once for the header and once for its schema hops.
+    assert (
+        count_header_expansions(
+            {"X": LocalReference(uri="#/components/headers/H")},
+            chain,
+            {"headers": {"H": {"schema": ref_a}}},
+        )
+        == 4
+    )
+    # Unusable references are not charged beyond the hops that were found.
+    assert count_header_expansions({"X": {"schema": {"$ref": "#/components/schemas/Nope"}}}, {}) == 0
+    cycle = {"A": {"$ref": "#/components/schemas/B"}, "B": {"$ref": "#/components/schemas/A"}}
+    assert count_header_expansions({"X": {"schema": ref_a}}, cycle) == 2
+
+
+@pytest.mark.parametrize("in_content", [False, True])
+def test_header_schema_budget_exhaustion_is_a_budget_diagnostic_not_an_unsupported_reference(
+    monkeypatch: pytest.MonkeyPatch, in_content: bool
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_ENDPOINT_EXPANSIONS", 2)
+    ref = {"$ref": "#/components/schemas/A"}
+    definition = {"content": {JSON_MEDIA: {"schema": ref}}} if in_content else {"schema": ref}
+    components = components_with(
+        schemas={"A": {"$ref": "#/components/schemas/B"}, "B": {"$ref": RATE_URI}, "Rate": RATE_RAW}
+    )
+    suite = generate_test_suite(
+        make_result(
+            make_endpoint("/items", responses={"200": header_response({"X": definition})}),
+            make_endpoint("/plain"),
+            components=components,
+        )
+    )
+
+    assert [case.path for case in suite.cases] == ["/plain"]
+    [diagnostic] = suite.diagnostics
+    assert diagnostic.code == "generation_expansion_budget_exceeded"
+    assert diagnostic.endpoint_path == "/items"
+    assert diagnostic.source_pointer == "/components/schemas/B"
+    assert diagnostic.reference_uri == RATE_URI
+    assert "per-endpoint limit of 2" in diagnostic.message
+
+
+def test_header_schema_hops_are_charged_to_the_suite_expansion_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_SUITE_EXPANSIONS", 2)
+    endpoints = tuple(
+        make_endpoint(
+            f"/e{index}",
+            responses={"200": header_response({"X": {"schema": {"$ref": RATE_URI}}})},
+        )
+        for index in range(4)
+    )
+
+    suite = generate_test_suite(
+        make_result(*endpoints, components=components_with(schemas={"Rate": RATE_RAW}))
+    )
+
+    assert [case.path for case in suite.cases] == ["/e0", "/e1"]
+    assert [item.code for item in suite.diagnostics] == ["generation_expansion_budget_exceeded"]
+    assert suite.diagnostics[0].endpoint_path == "/e2"
+    assert "per-suite limit of 2" in suite.diagnostics[0].message
+
+
+def test_header_snapshots_and_diagnostics_have_a_deterministic_order() -> None:
+    shared = Response(
+        description="Shared",
+        headers={  # type: ignore[arg-type]
+            "X-Z": {"schema": {"$ref": "#/components/schemas/Z"}},
+            "X-A": {"content": {"text/plain": {"schema": {"$ref": "#/components/schemas/A"}}}},
+            "X-M": {"schema": {"$ref": RATE_URI}},
+        },
+    )
+    components = components_with(schemas={"Rate": RATE_RAW}, responses={"Shared": shared})
+    responses: dict[str, Response | LocalReference] = {
+        "default": LocalReference(uri="#/components/responses/Shared"),
+        "404": LocalReference(uri="#/components/responses/Shared"),
+        "200": header_response(
+            {
+                "X-C": {"schema": {"$ref": "#/components/schemas/C"}},
+                "X-B": {"schema": {"$ref": RATE_URI}},
+            }
+        ),
+    }
+    suite = response_suite(responses, components)
+    reversed_suite = response_suite(dict(reversed(list(responses.items()))), components)
+
+    assert suite == reversed_suite
+    assert [(item.source_pointer, item.reference_uri) for item in suite.diagnostics] == [
+        (f"{HEADERS_POINTER}/X-C/schema", "#/components/schemas/C"),
+        ("/components/responses/Shared/headers/X-A/content/text~1plain/schema", "#/components/schemas/A"),
+        ("/components/responses/Shared/headers/X-Z/schema", "#/components/schemas/Z"),
+    ]
+    by_status = {item.status_key: item for item in suite.cases[0].response_expectations}
+    assert list(by_status) == ["200", "404", "default"]
+    assert [header.name for header in by_status["200"].headers] == ["X-B", "X-C"]
+    assert [header.name for header in by_status["404"].headers] == ["X-A", "X-M", "X-Z"]
+    assert by_status["404"].headers == by_status["default"].headers
+    assert by_status["404"].headers[1].resolved_header_schema == rate_snapshot()
+    assert by_status["404"].headers[0].resolved_content_schemas == {}
+
+
+def test_resolved_header_snapshots_are_isolated_from_the_input_and_between_cases() -> None:
+    query = Parameter(
+        name="q", location="query", required=True,
+        schema=Schema(raw={"type": "string"}), source_scope="operation",
+    )
+    components = components_with(schemas={"Rate": {"type": "object", "properties": {"n": {"type": "integer"}}}})
+    result = make_result(
+        make_endpoint(
+            "/items",
+            parameters=(query,),
+            responses={
+                "200": header_response(
+                    {
+                        "X-D": {"schema": {"$ref": RATE_URI}},
+                        "X-C": {"content": {JSON_MEDIA: {"schema": {"$ref": RATE_URI}}}},
+                    }
+                )
+            },
+        ),
+        components=components,
+    )
+    before = result.model_dump_json()
+
+    suite = generate_test_suite(result)
+
+    assert len(suite.cases) >= 2
+    first, second = (case.response_expectations[0] for case in suite.cases[:2])
+    direct_first = first.headers[1].resolved_header_schema.resolved  # type: ignore[union-attr]
+    direct_second = second.headers[1].resolved_header_schema.resolved  # type: ignore[union-attr]
+    content_first = first.headers[0].resolved_content_schemas[JSON_MEDIA].resolved
+    assert direct_first.raw is not direct_second.raw
+    assert direct_first.raw is not components.schemas["Rate"].raw
+    assert direct_first.raw is not content_first.raw
+    assert direct_first.raw is not first.headers[1].header_schema.raw  # type: ignore[union-attr]
+    direct_first.raw["properties"]["n"]["type"] = "string"  # type: ignore[index]
+    content_first.raw["properties"]["n"]["type"] = "boolean"  # type: ignore[index]
+    assert direct_second.raw["properties"]["n"]["type"] == "integer"  # type: ignore[index]
+    assert second.headers[0].resolved_content_schemas[JSON_MEDIA].resolved.raw["properties"]["n"]["type"] == "integer"  # type: ignore[index]
+    assert components.schemas["Rate"].raw["properties"]["n"]["type"] == "integer"  # type: ignore[index]
+    assert first.headers[1].header_schema.raw == {"$ref": RATE_URI}  # type: ignore[union-attr]
+    assert result.model_dump_json() == before
+    fresh = generate_test_suite(result).cases[0].response_expectations[0]
+    assert fresh.headers[1].resolved_header_schema.resolved.raw["properties"]["n"]["type"] == "integer"  # type: ignore[index, union-attr]
+
+
+def test_the_resolved_header_fields_are_frozen_and_strict() -> None:
+    suite = header_suite({"X": {"schema": {"$ref": RATE_URI}}})
+    [header] = baseline_expectation(suite).headers
+
+    with pytest.raises(ValidationError):
+        header.resolved_header_schema = None  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        ResponseHeaderExpectation(name="X", resolved_content_schemas={"a": {"reference_chain": []}})  # type: ignore[dict-item]
+    with pytest.raises(ValidationError):
+        ResponseHeaderExpectation(name="X", unknown_field=1)  # type: ignore[call-arg]
+
+
+def test_old_serialized_headers_still_load_and_new_fields_keep_the_existing_field_order() -> None:
+    old_json = json.dumps({"name": "X-Rate", "header_schema": {"raw": {"type": "string"}}})
+    restored = ResponseHeaderExpectation.model_validate_json(old_json)
+
+    assert restored.resolved_header_schema is None
+    assert restored.resolved_content_schemas == {}
+    assert restored == ResponseHeaderExpectation(
+        name="X-Rate", header_schema=Schema(raw={"type": "string"})
+    )
+    assert list(restored.model_dump()) == [
+        "name",
+        "reference_chain",
+        "description",
+        "required",
+        "deprecated",
+        "header_schema",
+        "content_schemas",
+        "style",
+        "explode",
+        "extensions",
+        "resolved_header_schema",
+        "resolved_content_schemas",
+    ]
+    # A header without a schema reference serializes the new fields as null and {}.
+    plain = restored.model_dump(mode="json")
+    assert plain["resolved_header_schema"] is None
+    assert plain["resolved_content_schemas"] == {}
+
+
+def test_a_suite_with_header_snapshots_round_trips_through_json() -> None:
+    suite = header_suite(
+        {
+            "X-D": {"schema": {"$ref": RATE_URI}},
+            "X-C": {"content": {JSON_MEDIA: {"schema": {"$ref": RATE_URI}}}},
+        }
+    )
+
+    restored = GeneratedTestSuite.model_validate_json(suite.model_dump_json())
+
+    assert restored == suite
+    content, direct = restored.cases[0].response_expectations[0].headers
+    assert direct.resolved_header_schema == rate_snapshot()
+    assert content.resolved_content_schemas == {JSON_MEDIA: rate_snapshot()}
+    dumped = suite.model_dump(mode="json")["cases"][0]["response_expectations"][0]["headers"]
+    assert dumped[1]["resolved_header_schema"] == {
+        "reference_chain": [RATE_URI],
+        "pointer": "/components/schemas/Rate",
+        "resolved": {"raw": RATE_RAW},
+        "nested_references": None,
+    }
+
+
+@BOTH_OPENAPI_VERSIONS
+def test_normalized_document_resolves_header_schema_references(version: str) -> None:
+    document = {
+        "openapi": version,
+        "info": {"title": "T", "version": "1"},
+        "paths": {
+            "/items": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "description": "OK",
+                            "headers": {
+                                "X-Rate": {"schema": {"$ref": RATE_URI}},
+                                "X-Ref": {"$ref": "#/components/headers/Ref"},
+                            },
+                        }
+                    }
+                }
+            }
+        },
+        "components": {
+            "schemas": {"Rate": RATE_RAW},
+            "headers": {
+                "Ref": {"content": {"text/plain": {"schema": {"$ref": RATE_URI}}}}
+            },
+        },
+    }
+
+    suite = generate_test_suite(normalize_openapi_document(document))
+
+    rate, ref = baseline_expectation(suite).headers
+    assert suite.diagnostics == ()
+    assert (rate.name, ref.name) == ("X-Rate", "X-Ref")
+    assert rate.header_schema == Schema(raw={"$ref": RATE_URI})
+    assert rate.resolved_header_schema == rate_snapshot()
+    assert ref.reference_chain == ("#/components/headers/Ref",)
+    assert ref.content_schemas == {"text/plain": Schema(raw={"$ref": RATE_URI})}
+    assert ref.resolved_content_schemas == {"text/plain": rate_snapshot()}
+
+
+def test_response_body_schema_resolution_is_unchanged_by_header_resolution() -> None:
+    suite = response_suite(
+        {
+            "200": Response(
+                description="OK",
+                content={JSON_MEDIA: MediaType(schema=Schema(raw={"$ref": RATE_URI}))},
+                headers={"X": {"schema": {"$ref": RATE_URI}}},  # type: ignore[arg-type]
+            )
+        },
+        components_with(schemas={"Rate": RATE_RAW}),
+    )
+
+    expectation = baseline_expectation(suite)
+    body = expectation.resolved_schemas_by_media_type[JSON_MEDIA]
+    assert body.reference_chain == (RATE_URI,)
+    assert body.resolved == Schema(raw=RATE_RAW)  # type: ignore[arg-type]
+    assert body.nested_references is not None  # response bodies still index nested references
+    assert expectation.headers[0].resolved_header_schema.nested_references is None  # type: ignore[union-attr]

@@ -4452,6 +4452,64 @@ def _parse_response_header(
     )
 
 
+def _resolve_header_schema_snapshot(
+    schema: Schema | None,
+    pointer: str,
+    report: Callable[[str, _UnsupportedOperation, str], None],
+) -> ResolvedResponseSchema | None:
+    """Resolve the top-level local reference chain of one declared header schema.
+
+    Returns None for a missing schema, a schema that is not a reference, and a
+    reference that cannot be used; the last case is reported with the response
+    schema reference code at the pointer of the offending node, and the declared
+    schema is left unchanged either way. Every followed hop is charged to the
+    expansion budget, and an exhausted budget is not caught here: it propagates
+    like it does for a response body schema. References nested inside the
+    resolved schema are neither resolved nor indexed.
+    """
+    if schema is None or _reference_uri(schema.raw) is None:
+        return None
+    try:
+        raw, final_pointer, chain = _follow_schema_reference(schema.raw, pointer)
+    except _UnsupportedOperation as issue:
+        report(
+            _RESPONSE_SCHEMA_CODE,
+            issue,
+            f"Response header schema reference was not resolved ({issue.code}): {issue}",
+        )
+        return None
+    # Schema detaches a copy of the component data on construction.
+    return ResolvedResponseSchema(
+        reference_chain=chain, pointer=final_pointer, resolved=Schema(raw=raw)
+    )
+
+
+def _with_header_schema_snapshots(
+    header: ResponseHeaderExpectation,
+    declaration: str,
+    report: Callable[[str, _UnsupportedOperation, str], None],
+) -> ResponseHeaderExpectation:
+    """Return the header with its resolved top-level schema snapshots, if any."""
+    resolved_header_schema = _resolve_header_schema_snapshot(
+        header.header_schema, _child(declaration, "schema"), report
+    )
+    resolved_content: dict[str, ResolvedResponseSchema] = {}
+    for media_type, schema in (header.content_schemas or {}).items():
+        snapshot = _resolve_header_schema_snapshot(
+            schema, _child(declaration, "content", media_type, "schema"), report
+        )
+        if snapshot is not None:
+            resolved_content[media_type] = snapshot
+    if resolved_header_schema is None and not resolved_content:
+        return header
+    return header.model_copy(
+        update={
+            "resolved_header_schema": resolved_header_schema,
+            "resolved_content_schemas": resolved_content,
+        }
+    )
+
+
 def _check_server_variable(value: Any, pointer: str, *, enforce_enum_rules: bool) -> None:
     """Check a server variable's shape.
 
@@ -5155,15 +5213,17 @@ def _response_expectations(
                 report(_RESPONSE_HEADER_CODE, issue, str(issue))
                 continue
             try:
-                headers.append(
-                    _parse_response_header(
-                        name, raw_header, header_declaration, chain, override
-                    )
+                parsed = _parse_response_header(
+                    name, raw_header, header_declaration, chain, override
                 )
             except _UnsupportedOperation as issue:
                 if issue.reference_uri is None and chain:
                     issue.reference_uri = chain[-1]  # the reference to the bad target
                 report(_RESPONSE_HEADER_CODE, issue, str(issue))
+                continue
+            # A schema reference that cannot be resolved is reported inside; the
+            # header, its declared schema, the response and the endpoint stay.
+            headers.append(_with_header_schema_snapshots(parsed, header_declaration, report))
 
         links: list[ResponseLinkExpectation] = []
         for name in sorted(response.links):
