@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from contextvars import ContextVar
 from copy import deepcopy
+import ipaddress
 import math
 import re
 from datetime import date
@@ -88,6 +89,7 @@ _FORMAT_TYPES = {
     "date-time": "string",
     "uuid": "string",
     "email": "string",
+    "ipv4": "string",
 }
 # `password` is a UI hint in both supported OpenAPI versions, not a constraint.
 # It is accepted on string schemas only and does not restrict or change a value.
@@ -105,6 +107,7 @@ _FORMAT_FALLBACKS = {
     "date-time": ("2000-01-01T00:00:00Z", "2000-01-01T00:00:00.000Z"),
     "uuid": ("00000000-0000-4000-8000-000000000000",),
     "email": ("user@example.com",),
+    "ipv4": ("192.0.2.1",),
 }
 _DATE_PATTERN = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})")
 _DATE_TIME_PATTERN = re.compile(
@@ -6577,6 +6580,8 @@ def _format_matches(name: Any, value: Any) -> bool:
             return _valid_date_time(value)
         if name == "uuid":
             return _UUID_PATTERN.fullmatch(value) is not None
+        if name == "ipv4":
+            return _valid_ipv4(value)
         return _valid_email(value)
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return False
@@ -6615,6 +6620,20 @@ def _valid_date_time(value: str) -> bool:
         return False
     offset_hour, offset_minute = match.groups()[6:]
     return offset_hour is None or (int(offset_hour) <= 23 and int(offset_minute) <= 59)
+
+
+def _valid_ipv4(value: str) -> bool:
+    """A dotted-quad IPv4 address as accepted by `ipaddress.IPv4Address`.
+
+    The value is only checked, never replaced. It must also equal the address's
+    own canonical text, so the result does not depend on how a Python version
+    treats leading zeros (`01.2.3.4`); IPv6, prefixes, scopes and anything that
+    is not four decimal octets are rejected by the standard library.
+    """
+    try:
+        return str(ipaddress.IPv4Address(value)) == value
+    except ValueError:
+        return False
 
 
 def _valid_email(value: str) -> bool:

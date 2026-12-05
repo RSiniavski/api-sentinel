@@ -7094,6 +7094,7 @@ FORMAT_FALLBACKS = {
     "date-time": ("string", "2000-01-01T00:00:00Z"),
     "uuid": ("string", "00000000-0000-4000-8000-000000000000"),
     "email": ("string", "user@example.com"),
+    "ipv4": ("string", "192.0.2.1"),
 }
 
 
@@ -18295,7 +18296,7 @@ def test_other_unknown_keywords_remain_rejected(keyword: str, version: str) -> N
 
 @pytest.mark.parametrize("version", ANNOTATION_VERSIONS)
 @pytest.mark.parametrize(
-    "name", ["uri", "binary", "byte", "hostname", "ipv4", "Password", "PASSWORD", "passwords", ""]
+    "name", ["uri", "binary", "byte", "hostname", "ipv6", "Password", "PASSWORD", "passwords", ""]
 )
 def test_other_unsupported_formats_remain_rejected(name: str, version: str) -> None:
     diagnostic = only_diagnostic(format_suite({"type": "string", "format": name}, version))
@@ -22173,3 +22174,313 @@ def test_response_body_schema_resolution_is_unchanged_by_header_resolution() -> 
     assert body.resolved == Schema(raw=RATE_RAW)  # type: ignore[arg-type]
     assert body.nested_references is not None  # response bodies still index nested references
     assert expectation.headers[0].resolved_header_schema.nested_references is None  # type: ignore[union-attr]
+
+
+# --- Step 8.45: `ipv4` format ---
+
+IPV4_VALID = [
+    "192.0.2.1", "0.0.0.0", "255.255.255.255", "127.0.0.1", "10.0.0.255", "1.2.3.4",
+    "0.0.0.1", "100.200.250.9",
+]
+IPV4_OUT_OF_RANGE = ["256.0.0.1", "1.2.3.256", "999.1.1.1", "1.300.1.1", "1.2.3.-1", "4294967296"]
+IPV4_NOT_FOUR_OCTETS = [
+    "1.2.3", "1.2.3.4.5", "1.2.3.", ".1.2.3", "1..2.3", "1", "3232235777", "1.2.3.4.",
+]
+IPV6 = ["::1", "::", "2001:db8::1", "::ffff:192.0.2.1", "fe80::1%eth0", "2001:0db8:0000:0000:0000:0000:0000:0001"]
+NOT_AN_ADDRESS = [
+    "localhost", "example.com", "not-an-ip", "", "1.2.3.a", "0x7f.0.0.1", "a.b.c.d", "1,2,3,4", "null",
+]
+IPV4_BAD_FORMATTING = [
+    "1.2.3.4 ", " 1.2.3.4", "1.2.3.4\n", "\n1.2.3.4", "1.2.3.4\t", "1.2.3.4\x00", "1.2.3.4/24",
+    "192.0.2.1:80", "http://1.2.3.4", "[1.2.3.4]", "01.2.3.4", "1.02.3.4", "1.2.3.004", "00.0.0.0",
+    "+1.2.3.4", "1.2.3.+4", "\u0661.\u0662.\u0663.\u0664", "\uff11.\uff12.\uff13.\uff14", "1 .2.3.4",
+]
+
+
+def ipv4_schema(**extra: object) -> dict[str, object]:
+    return {"type": "string", "format": "ipv4", **extra}
+
+
+def assert_ipv4_rejected(schema: dict[str, object], version: str = "3.1.1") -> None:
+    suite = format_suite(schema, version)
+    assert suite.cases == ()
+    assert [item.code for item in suite.diagnostics] == ["no_positive_schema_value"]
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.1"])
+def test_ipv4_without_other_candidates_generates_the_fixed_documentation_address(version: str) -> None:
+    value = format_value(ipv4_schema(), version)
+
+    assert value == "192.0.2.1"
+    assert format_value(ipv4_schema(), version) == value
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.1"])
+@pytest.mark.parametrize("text", IPV4_VALID)
+def test_valid_ipv4_candidates_are_kept_exactly(text: str, version: str) -> None:
+    for keyword in ("const", "default", "example"):
+        value = format_value(ipv4_schema(**{keyword: text}), version)
+        assert value == text and type(value) is str, keyword
+    assert format_value(ipv4_schema(enum=["::1", text]), version) == text
+    assert format_value(ipv4_schema(examples=["nope", text]), version) == text
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.1"])
+@pytest.mark.parametrize(
+    "text", IPV4_OUT_OF_RANGE + IPV4_NOT_FOUR_OCTETS + IPV6 + NOT_AN_ADDRESS + IPV4_BAD_FORMATTING
+)
+def test_invalid_ipv4_const_and_enum_values_report_no_positive_value(text: str, version: str) -> None:
+    assert_ipv4_rejected(ipv4_schema(const=text), version)
+    assert_ipv4_rejected(ipv4_schema(enum=[text]), version)
+
+
+@pytest.mark.parametrize(
+    "text", IPV4_OUT_OF_RANGE + IPV4_NOT_FOUR_OCTETS + IPV6 + NOT_AN_ADDRESS + IPV4_BAD_FORMATTING
+)
+def test_invalid_ipv4_example_and_default_are_rejected_not_repaired(text: str) -> None:
+    # No invalid candidate is normalized or replaced: the fixed fallback is used instead.
+    assert format_value(ipv4_schema(example=text)) == "192.0.2.1"
+    assert format_value(ipv4_schema(default=text)) == "192.0.2.1"
+    assert format_value(ipv4_schema(examples=[text])) == "192.0.2.1"
+    assert format_value(ipv4_schema(example=text, default="10.1.2.3")) == "10.1.2.3"
+    assert format_value(ipv4_schema(example=text, examples=["0.0.0.0"])) == "0.0.0.0"
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (ipv4_schema(example="10.0.0.1", default="10.0.0.2"), "10.0.0.1"),
+        (ipv4_schema(example="256.0.0.1", default="255.255.255.255"), "255.255.255.255"),
+        (ipv4_schema(default="::1", examples=["bad", "0.0.0.0", "1.1.1.1"]), "0.0.0.0"),
+        (ipv4_schema(enum=["256.1.1.1", "::1", "10.0.0.1", "10.0.0.2"]), "10.0.0.1"),
+        # Like every other string schema, enum candidates come before an example.
+        (ipv4_schema(enum=["10.0.0.1", "10.0.0.2"], example="10.0.0.2"), "10.0.0.1"),
+        (ipv4_schema(const="0.0.0.0", example="10.0.0.1"), "0.0.0.0"),
+    ],
+)
+def test_ipv4_candidate_order_matches_the_existing_formats(schema: dict[str, object], expected: str) -> None:
+    assert format_value(schema) == expected
+
+
+def test_an_invalid_ipv4_const_is_not_rescued_by_a_valid_example() -> None:
+    assert_ipv4_rejected(ipv4_schema(const="256.0.0.1", example="10.0.0.1", default="10.0.0.2"))
+
+
+@pytest.mark.parametrize("value", [3232235777, 0, 1, True, False, 1.5, ["192", "0", "2", "1"], {"a": 1}])
+def test_non_string_values_never_satisfy_ipv4(value: object) -> None:
+    assert generator_module._format_matches("ipv4", value) is False
+    assert_ipv4_rejected(ipv4_schema(const=value))
+    assert_ipv4_rejected(ipv4_schema(enum=[value]))
+    assert format_value(ipv4_schema(example=value)) == "192.0.2.1"
+    assert generator_module._format_matches("ipv4", b"192.0.2.1") is False
+    assert generator_module._format_matches("ipv4", "192.0.2.1") is True
+
+
+def test_ipv4_validation_agrees_with_the_standard_library() -> None:
+    import ipaddress
+
+    for text in IPV4_VALID + IPV4_OUT_OF_RANGE + IPV4_NOT_FOUR_OCTETS + IPV6 + NOT_AN_ADDRESS + IPV4_BAD_FORMATTING:
+        try:
+            canonical = str(ipaddress.IPv4Address(text)) == text
+        except ValueError:
+            canonical = False
+        assert generator_module._format_matches("ipv4", text) is canonical, text
+    assert [text for text in IPV4_VALID if not generator_module._format_matches("ipv4", text)] == []
+
+
+def test_ipv4_nullable_values_follow_each_openapi_version() -> None:
+    assert format_value({**ipv4_schema(nullable=True), "const": None}, "3.0.3") is None
+    assert format_value(ipv4_schema(nullable=True), "3.0.3") == "192.0.2.1"
+    assert format_value({"type": ["string", "null"], "format": "ipv4", "const": None}) is None
+    assert format_value({"type": ["string", "null"], "format": "ipv4"}) == "192.0.2.1"
+    assert_ipv4_rejected({"type": ["string", "null"], "format": "ipv4", "const": "::1"})
+    assert_ipv4_rejected({**ipv4_schema(nullable=True), "const": "::1"}, "3.0.3")
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.1"])
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "integer", "format": "ipv4"},
+        {"type": "number", "format": "ipv4"},
+        {"type": "boolean", "format": "ipv4"},
+        {"type": "object", "format": "ipv4"},
+        {"type": "array", "format": "ipv4"},
+        {"format": "ipv4"},
+    ],
+)
+def test_ipv4_on_an_incompatible_or_missing_type_keeps_the_existing_diagnostic(
+    schema: dict[str, object], version: str
+) -> None:
+    suite = format_suite(schema, version)
+
+    assert suite.cases == ()
+    [diagnostic] = suite.diagnostics
+    assert diagnostic.code == "unsupported_schema_form"
+    assert diagnostic.message == "Schema format 'ipv4' requires the string type."
+    assert diagnostic.source_pointer == (
+        "/paths/~1formatted/post/requestBody/content/application~1json/schema/properties/v/format"
+    )
+
+
+@pytest.mark.parametrize("schema", [{"type": ["integer", "null"], "format": "ipv4"}, {"type": "null", "format": "ipv4"}])
+def test_ipv4_on_an_incompatible_openapi_31_type_is_reported(schema: dict[str, object]) -> None:
+    suite = format_suite(schema)
+
+    assert suite.cases == ()
+    assert [item.code for item in suite.diagnostics] == ["unsupported_schema_form"]
+    assert suite.diagnostics[0].message == "Schema format 'ipv4' requires the string type."
+
+
+@pytest.mark.parametrize("name", ["IPv4", "IPV4", "ipv4 ", " ipv4", "ip4", "ipv6", "ip-address"])
+def test_other_ip_format_spellings_remain_unsupported(name: str) -> None:
+    suite = format_suite({"type": "string", "format": name})
+
+    assert suite.cases == ()
+    assert [item.code for item in suite.diagnostics] == ["unsupported_schema_keyword"]
+    assert suite.diagnostics[0].message == "Schema keyword 'format' is outside the supported subset."
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        (ipv4_schema(minLength=9, maxLength=9), "192.0.2.1"),
+        (ipv4_schema(minLength=1, maxLength=15), "192.0.2.1"),
+        (ipv4_schema(example="0.0.0.0", maxLength=7), "0.0.0.0"),
+        (ipv4_schema(const="255.255.255.255", minLength=15), "255.255.255.255"),
+        # A candidate that is too long is rejected, then the fixed fallback is tried.
+        (ipv4_schema(example="255.255.255.255", maxLength=14), "192.0.2.1"),
+    ],
+)
+def test_ipv4_length_bounds_are_checked_against_the_candidate(
+    schema: dict[str, object], expected: str
+) -> None:
+    assert format_value(schema) == expected
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        ipv4_schema(maxLength=8),
+        ipv4_schema(minLength=10),
+        ipv4_schema(pattern="^10[.]"),
+    ],
+)
+def test_ipv4_fallback_that_violates_another_constraint_reports_no_positive_value(
+    schema: dict[str, object],
+) -> None:
+    assert_ipv4_rejected(schema)
+
+
+def test_ipv4_does_not_generate_wrong_format_or_length_violation_cases() -> None:
+    for schema in (ipv4_schema(), ipv4_schema(minLength=7, maxLength=15), ipv4_schema(enum=["10.0.0.1"])):
+        suite = format_suite(schema)
+
+        assert suite.cases[0].category == "positive"
+        assert set(suite.cases[0].request_body.value) == {"v"}  # type: ignore[union-attr]
+        assert generator_module._format_matches(
+            "ipv4", suite.cases[0].request_body.value["v"]  # type: ignore[union-attr, index]
+        )
+        assert {item.code for item in suite.diagnostics} <= FORMAT_SKIP_CODES
+        assert not {case.violated_constraint for case in suite.cases} & {"format", "minLength", "maxLength", "enum"}
+        for case in suite.cases[1:]:
+            assert case.violated_constraint in {"required_request_body", "required_property", "type"}
+
+
+def test_ipv4_works_for_primitive_parameters() -> None:
+    endpoint = make_endpoint(
+        "/hosts",
+        parameters=(
+            Parameter(name="ip", location="query", required=True,
+                      schema=Schema(raw=ipv4_schema(example="0.0.0.0")), source_scope="operation"),
+            Parameter(name="x-forwarded", location="header", required=True,
+                      schema=Schema(raw=ipv4_schema(default="256.0.0.1")), source_scope="operation"),
+            Parameter(name="peer", location="path", required=True,
+                      schema=Schema(raw=ipv4_schema(const="255.255.255.255")), source_scope="operation"),
+        ),
+    )
+
+    suite = generate_test_suite(make_result(endpoint))
+
+    assert {item.name: item.value for item in suite.cases[0].parameters} == {
+        "ip": "0.0.0.0",
+        "x-forwarded": "192.0.2.1",
+        "peer": "255.255.255.255",
+    }
+    assert suite.diagnostics == ()
+
+
+def test_ipv4_array_items_use_the_same_candidates() -> None:
+    plain = unique_suite(ipv4_schema(examples=["10.0.0.1", "300.0.0.1", "10.0.0.2"]), 2)
+    fallback = unique_suite(ipv4_schema(), 2)
+
+    assert_distinct_positive(plain, ["10.0.0.1", "10.0.0.2"])
+    assert fallback.cases == ()
+    assert codes(fallback) == ["no_positive_schema_value"]
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.1"])
+def test_ipv4_through_a_schema_reference(version: str) -> None:
+    suite = generate_test_suite(
+        make_result(
+            format_endpoint({"$ref": "#/components/schemas/Host"}),
+            version=version,
+            components=components_with(schemas={"Host": ipv4_schema(example="10.20.30.40")}),
+        )
+    )
+
+    assert suite.cases[0].request_body.value == {"v": "10.20.30.40"}  # type: ignore[union-attr]
+    assert suite.diagnostics == ()
+
+
+@pytest.mark.parametrize("version", ["3.0.3", "3.1.1"])
+def test_identical_normalized_inputs_give_identical_ipv4_output(version: str) -> None:
+    def document() -> dict[str, object]:
+        return {
+            "openapi": version,
+            "info": {"title": "T", "version": "1"},
+            "paths": {
+                "/hosts/{peer}": {
+                    "post": {
+                        "parameters": [
+                            {"name": "peer", "in": "path", "required": True, "schema": ipv4_schema()},
+                            {"name": "via", "in": "query", "required": True,
+                             "schema": ipv4_schema(example="256.1.1.1", default="0.0.0.0")},
+                        ],
+                        "requestBody": {
+                            "required": True,
+                            "content": {"application/json": {"schema": {
+                                "type": "object",
+                                "required": ["ip", "nets"],
+                                "properties": {
+                                    "ip": ipv4_schema(enum=["::1", "255.255.255.255"]),
+                                    "nets": {"type": "array", "minItems": 2, "items": ipv4_schema()},
+                                },
+                            }}},
+                        },
+                        "responses": {"400": {"description": "Bad"}},
+                    }
+                }
+            },
+        }
+
+    first = generate_test_suite(normalize_openapi_document(document()))
+    second = generate_test_suite(normalize_openapi_document(document()))
+
+    assert first == second
+    assert first.model_dump_json() == second.model_dump_json()
+    assert [case.case_id for case in first.cases] == [case.case_id for case in second.cases]
+    positive = first.cases[0]
+    assert {item.name: item.value for item in positive.parameters} == {"peer": "192.0.2.1", "via": "0.0.0.0"}
+    assert positive.request_body.value == {"ip": "255.255.255.255", "nets": ["192.0.2.1", "192.0.2.1"]}  # type: ignore[union-attr]
+
+
+def test_ipv4_edge_cases_do_not_change_other_formats() -> None:
+    # The new format does not alter the other string formats' candidates.
+    for name, (schema_type, expected) in FORMAT_FALLBACKS.items():
+        if name != "ipv4":
+            assert format_value({"type": schema_type, "format": name}) == expected
+    assert_ipv4_rejected({"type": "string", "format": "uuid", "const": "192.0.2.1"})
+    assert_ipv4_rejected({"type": "string", "format": "email", "const": "192.0.2.1"})
+    assert_ipv4_rejected(ipv4_schema(const="user@example.com"))
+    assert_ipv4_rejected(ipv4_schema(const="00000000-0000-4000-8000-000000000000"))
