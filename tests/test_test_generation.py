@@ -22484,3 +22484,313 @@ def test_ipv4_edge_cases_do_not_change_other_formats() -> None:
     assert_ipv4_rejected({"type": "string", "format": "email", "const": "192.0.2.1"})
     assert_ipv4_rejected(ipv4_schema(const="user@example.com"))
     assert_ipv4_rejected(ipv4_schema(const="00000000-0000-4000-8000-000000000000"))
+
+
+# --- Step 8.46.1: ignored media types survive a later endpoint failure ---------------
+
+SKIP_JSON, SKIP_XML, SKIP_TEXT = PLAIN_JSON, "application/xml", "text/plain"
+UNDECLARED = (SecurityRequirement(schemes={"Undeclared": ()}),)
+
+
+def skipped_content(selected: object = SCHEMA_A) -> dict[str, object]:
+    return {SKIP_TEXT: SCHEMA_B, SKIP_JSON: selected, SKIP_XML: SCHEMA_B}
+
+
+def skip_endpoint(
+    body: RequestBody | LocalReference,
+    *,
+    path: str = "/x",
+    security: tuple[SecurityRequirement, ...] | None = None,
+    responses: dict[str, Response | LocalReference] | None = None,
+) -> Endpoint:
+    update: dict[str, object] = {"security": security}
+    if responses is not None:
+        update["responses"] = responses
+    return body_endpoint(body, path).model_copy(update=update)
+
+
+def skip_components(**extra: object) -> Components:
+    base = declared_security_schemes("apiKey").security_schemes
+    return Components(security_schemes={**base, **extra.pop("security_schemes", {})}, **extra)  # type: ignore[arg-type]
+
+
+def skip_suite(*endpoints: Endpoint, components: Components | None = None) -> GeneratedTestSuite:
+    return generate_test_suite(make_result(*endpoints, components=components or skip_components()))
+
+
+def ignored_pair() -> list[tuple[str, str | None]]:
+    return [
+        (IGNORED_CODE, ignored_pointer(SKIP_XML)),
+        (IGNORED_CODE, ignored_pointer(SKIP_TEXT)),
+    ]
+
+
+def assert_attributed_to_x(suite: GeneratedTestSuite) -> None:
+    assert [d.endpoint_path for d in suite.diagnostics] == ["/x"] * len(suite.diagnostics)
+    assert [d.endpoint_method for d in suite.diagnostics] == ["post"] * len(suite.diagnostics)
+
+
+MISSING_RESPONSE = {"400": LocalReference(uri="#/components/responses/Nope")}
+CYCLIC_RESPONSE = {"400": LocalReference(uri="#/components/responses/Loop")}
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_a_security_failure_after_selection_keeps_the_ignored_media_types_before_it(
+    required: bool,
+) -> None:
+    suite = skip_suite(skip_endpoint(media_body(skipped_content(), required=required), security=UNDECLARED))
+
+    assert suite.cases == ()
+    assert diagnostic_summary(suite) == [
+        *ignored_pair(),
+        ("unsupported_security_scheme_reference", "/paths/~1x/post/security/0/Undeclared"),
+    ]
+    assert_attributed_to_x(suite)
+    assert suite.diagnostics[0].message == (
+        "Request media type 'application/xml' was ignored; 'application/json' is generated."
+    )
+    assert suite.diagnostics[1].message == (
+        "Request media type 'text/plain' was ignored; 'application/json' is generated."
+    )
+    assert suite.diagnostics[2].message == "Security scheme is not declared in components.securitySchemes."
+
+
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize(
+    ("responses", "components", "code", "uri"),
+    [
+        (MISSING_RESPONSE, None, "unsupported_response_reference", "#/components/responses/Nope"),
+        (
+            CYCLIC_RESPONSE,
+            skip_components(responses={"Loop": LocalReference(uri="#/components/responses/Loop")}),
+            "unsupported_response_reference",
+            "#/components/responses/Loop",
+        ),
+    ],
+)
+def test_a_response_reference_failure_after_selection_keeps_the_ignored_media_types_before_it(
+    required: bool,
+    responses: dict[str, Response | LocalReference],
+    components: Components | None,
+    code: str,
+    uri: str,
+) -> None:
+    suite = skip_suite(
+        skip_endpoint(media_body(skipped_content(), required=required), responses=responses),
+        components=components,
+    )
+
+    assert suite.cases == ()
+    assert diagnostic_summary(suite) == [*ignored_pair(), (code, "/paths/~1x/post/responses/400")]
+    assert [d.reference_uri for d in suite.diagnostics] == [None, None, uri]
+    assert_attributed_to_x(suite)
+
+
+def test_every_security_issue_is_reported_in_order_after_the_ignored_media_types() -> None:
+    security = (
+        SecurityRequirement(schemes={"Zeta": (), "Alpha": (), "apiKey": ()}),
+        SecurityRequirement(schemes={"apiKey": ()}),
+        SecurityRequirement(schemes={"Missing2": ()}),
+    )
+    for required in (True, False):
+        suite = skip_suite(skip_endpoint(media_body(skipped_content(), required=required), security=security))
+
+        assert suite.cases == ()
+        assert diagnostic_summary(suite) == [
+            *ignored_pair(),
+            ("unsupported_security_scheme_reference", "/paths/~1x/post/security/0/Alpha"),
+            ("unsupported_security_scheme_reference", "/paths/~1x/post/security/0/Zeta"),
+            ("unsupported_security_scheme_reference", "/paths/~1x/post/security/2/Missing2"),
+        ]
+        assert_attributed_to_x(suite)
+
+
+def test_an_oauth_scope_and_a_missing_scheme_failure_keep_all_issues_after_the_ignored_types() -> None:
+    components = skip_components(
+        security_schemes={
+            "oauth": SecurityScheme(
+                type="oauth2",
+                flows={"implicit": {"authorizationUrl": "https://example.com/a", "scopes": {"read": "r"}}},  # type: ignore[call-arg]
+            )
+        }
+    )
+    security = (
+        SecurityRequirement(schemes={"oauth": ("write",)}),
+        SecurityRequirement(schemes={"Undeclared": ()}),
+    )
+    suite = skip_suite(skip_endpoint(media_body(skipped_content(), required=True), security=security), components=components)
+
+    codes = [item.code for item in suite.diagnostics]
+    assert codes[:2] == [IGNORED_CODE, IGNORED_CODE]
+    assert len(codes) == 4
+    assert suite.diagnostics[-1].source_pointer == "/paths/~1x/post/security/1/Undeclared"
+    assert suite.cases == ()
+
+
+def test_the_response_failure_is_reported_instead_of_the_security_failure_that_is_never_reached() -> None:
+    suite = skip_suite(
+        skip_endpoint(media_body(skipped_content(), required=True), security=UNDECLARED, responses=MISSING_RESPONSE)
+    )
+
+    assert diagnostic_summary(suite) == [
+        *ignored_pair(),
+        ("unsupported_response_reference", "/paths/~1x/post/responses/400"),
+    ]
+
+
+def test_the_diagnostics_of_a_skipped_endpoint_do_not_depend_on_the_declaration_order() -> None:
+    content = {**skipped_content(), "image/png": SCHEMA_B, "application/vnd.zip": SCHEMA_B}
+    results = set()
+    for required in (True, False):
+        for order in (list(content.items()), list(reversed(content.items())), sorted(content.items(), key=lambda item: len(item[0]))):
+            suite = skip_suite(skip_endpoint(media_body(dict(order), required=required), security=UNDECLARED))
+            results.add((required, suite.model_dump_json()))
+            assert diagnostic_summary(suite) == [
+                (IGNORED_CODE, ignored_pointer("application/vnd.zip")),
+                (IGNORED_CODE, ignored_pointer(SKIP_XML)),
+                (IGNORED_CODE, ignored_pointer("image/png")),
+                (IGNORED_CODE, ignored_pointer(SKIP_TEXT)),
+                ("unsupported_security_scheme_reference", "/paths/~1x/post/security/0/Undeclared"),
+            ]
+    assert len(results) == 2  # one stable output for each of the two body modes
+
+
+def test_a_skipped_endpoint_does_not_leak_its_diagnostics_into_another_endpoint() -> None:
+    suite = skip_suite(
+        skip_endpoint(media_body(skipped_content(), required=True), path="/x", security=UNDECLARED),
+        skip_endpoint(media_body({SKIP_JSON: SCHEMA_A, SKIP_XML: SCHEMA_B}, required=True), path="/y"),
+    )
+
+    assert {case.path for case in suite.cases} == {"/y"}
+    assert [(d.endpoint_path, d.code) for d in suite.diagnostics] == [
+        ("/x", IGNORED_CODE),
+        ("/x", IGNORED_CODE),
+        ("/x", "unsupported_security_scheme_reference"),
+        ("/y", IGNORED_CODE),
+    ]
+    assert suite.diagnostics[3].source_pointer == "/paths/~1y/post/requestBody/content/application~1xml"
+
+
+def test_only_the_ignored_media_types_are_carried_not_other_baseline_diagnostics() -> None:
+    reserved = Parameter(
+        name="Authorization", location="header", required=True,
+        schema=Schema(raw={"type": "string"}), source_scope="operation",
+    )
+    endpoint = skip_endpoint(media_body(skipped_content(), required=True), security=UNDECLARED)
+    endpoint = endpoint.model_copy(update={"parameters": (*endpoint.parameters, reserved)})
+
+    suite = skip_suite(endpoint)
+
+    assert [item.code for item in suite.diagnostics] == [
+        IGNORED_CODE,
+        IGNORED_CODE,
+        "unsupported_security_scheme_reference",
+    ]
+
+
+def test_no_ignored_diagnostic_appears_when_no_media_type_was_selected() -> None:
+    cases = (
+        ({SKIP_XML: SCHEMA_A, SKIP_TEXT: SCHEMA_B}, "unsupported_request_media_type"),
+        ({SKIP_JSON: SCHEMA_A, "Application/JSON": SCHEMA_B}, "ambiguous_request_media_type"),
+    )
+    for content, body_code in cases:
+        # A required body that cannot be selected skips the endpoint before security is checked.
+        required = skip_suite(skip_endpoint(media_body(content, required=True), security=UNDECLARED))
+        assert required.cases == ()
+        assert diagnostic_summary(required) == [(body_code, "/paths/~1x/post/requestBody/content")]
+        # An optional one only loses its body; the security failure then skips the endpoint.
+        optional = skip_suite(skip_endpoint(media_body(content, required=False), security=UNDECLARED))
+        assert optional.cases == ()
+        assert diagnostic_summary(optional) == [
+            ("unsupported_security_scheme_reference", "/paths/~1x/post/security/0/Undeclared")
+        ]
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_a_successful_endpoint_still_reports_each_ignored_media_type_exactly_once(required: bool) -> None:
+    suite = skip_suite(
+        skip_endpoint(media_body(skipped_content(), required=required), security=(SecurityRequirement(schemes={"apiKey": ()}),))
+    )
+
+    assert diagnostic_summary(suite) == ignored_pair()
+    assert body_labels(suite) == {SKIP_JSON}
+    assert len(suite.cases) == 8
+    assert suite.cases[0].case_id == build_case_id("positive", "/x", "post", "baseline")
+    assert all(d.endpoint_path == "/x" for d in suite.diagnostics)
+
+
+@pytest.mark.parametrize("required", [True, False])
+def test_a_failing_selected_body_still_reports_the_same_diagnostics_as_before(required: bool) -> None:
+    suite = skip_suite(skip_endpoint(media_body(skipped_content(UNSUPPORTED_BODY_SCHEMA), required=required), security=UNDECLARED))
+
+    failure = (
+        "unsupported_schema_keyword",
+        "/paths/~1x/post/requestBody/content/application~1json/schema/properties/a/format",
+    )
+    if required:
+        assert suite.cases == ()
+        assert diagnostic_summary(suite) == [*ignored_pair(), failure]
+    else:
+        # The optional body failure is reported and the endpoint is then skipped by security.
+        assert suite.cases == ()
+        assert diagnostic_summary(suite) == [
+            *ignored_pair(),
+            ("unsupported_security_scheme_reference", "/paths/~1x/post/security/0/Undeclared"),
+        ]
+
+
+BUDGET_CHAIN = {
+    "A": Schema(raw={"$ref": "#/components/schemas/B"}),
+    "B": Schema(raw={"$ref": "#/components/schemas/C"}),
+    "C": Schema(raw=SCHEMA_A),  # type: ignore[arg-type]
+}
+
+
+@pytest.mark.parametrize("required", [True, False])
+@pytest.mark.parametrize("stage", ["body", "response", "security", "case"])
+def test_budget_exhaustion_still_discards_the_baseline_with_its_ignored_media_types(
+    monkeypatch: pytest.MonkeyPatch, required: bool, stage: str
+) -> None:
+    components = skip_components(
+        schemas=BUDGET_CHAIN,
+        responses={
+            "R1": LocalReference(uri="#/components/responses/R2"),
+            "R2": LocalReference(uri="#/components/responses/R3"),
+            "R3": Response(description="ok"),
+        },
+        security_schemes={
+            "S1": LocalReference(uri="#/components/securitySchemes/S2"),
+            "S2": LocalReference(uri="#/components/securitySchemes/S3"),
+            "S3": SECURITY_API_KEY,
+        },
+    )
+    selected: object = {"$ref": "#/components/schemas/A"} if stage == "body" else SCHEMA_A
+    responses = {"400": LocalReference(uri="#/components/responses/R1")} if stage == "response" else None
+    security = (SecurityRequirement(schemes={"S1": ()}),) if stage == "security" else None
+    if stage == "case":
+        monkeypatch.setattr(generator_module, "_MAX_SUITE_CASES", 0)
+        code = "generation_case_budget_exceeded"
+    else:
+        monkeypatch.setattr(generator_module, "_MAX_ENDPOINT_EXPANSIONS", 1)
+        code = "generation_expansion_budget_exceeded"
+
+    suite = skip_suite(
+        skip_endpoint(media_body(skipped_content(selected), required=required), security=security, responses=responses),
+        components=components,
+    )
+
+    assert suite.cases == ()
+    assert [item.code for item in suite.diagnostics] == [code]
+    assert suite.diagnostics[0].endpoint_path == "/x"
+    assert IGNORED_CODE not in {item.code for item in suite.diagnostics}
+
+
+def test_a_later_negative_step_budget_exhaustion_still_keeps_the_baseline_diagnostics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(generator_module, "_MAX_ENDPOINT_CASES", 2)
+
+    suite = skip_suite(skip_endpoint(media_body(skipped_content(), required=True)))
+
+    assert len(suite.cases) == 2
+    assert [item.code for item in suite.diagnostics] == [IGNORED_CODE, IGNORED_CODE, "generation_case_budget_exceeded"]

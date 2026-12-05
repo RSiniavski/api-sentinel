@@ -3864,10 +3864,18 @@ def _generate_endpoint(
         parameter_diagnostics.append(_unsupported_diagnostic(issue, endpoint))
     else:
         parameter_diagnostics.extend(ignored_media_types)
-    expectations, response_diagnostics = _response_expectations(endpoint, root, api)
-    parameter_diagnostics.extend(response_diagnostics)
-    security = endpoint.security if endpoint.security is not None else api.security
-    _check_security_schemes(endpoint, api, root)
+    try:
+        expectations, response_diagnostics = _response_expectations(endpoint, root, api)
+        parameter_diagnostics.extend(response_diagnostics)
+        security = endpoint.security if endpoint.security is not None else api.security
+        _check_security_schemes(endpoint, api, root)
+    except _UnsupportedOperation as issue:
+        # The endpoint is skipped, as for a required body that fails: the ignored
+        # media types are reported just before the failure. No other baseline
+        # diagnostic travels with it, and an exhausted budget is not caught here,
+        # so it still discards the whole baseline step.
+        issue.preceding = tuple(ignored_media_types)
+        raise
 
     case = _counted_case(
         case_id=build_case_id("positive", endpoint.path, endpoint.method, "baseline"),
