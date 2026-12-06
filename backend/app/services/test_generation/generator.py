@@ -4851,44 +4851,76 @@ def _nested_child_pointer(base: str, part: str) -> str:
     return base + _pointer(part)
 
 
+# The schema positions the nested traversal enters, in the fixed child order.
+# Values at these positions are schema nodes. Arbitrary JSON payload keywords
+# such as `example`, `examples`, `default`, `const`, `enum` and `x-` extensions
+# are not searched for `$ref`. Other schema-bearing keywords outside this
+# explicit set (currently `definitions`, `additionalItems` and `dependencies`)
+# are intentionally not traversed.
+# "map": an object of name -> schema (names are sorted); "list": an array of
+# schemas (stable list indexes); "single": one schema. Non-object values are
+# skipped. The keywords after `not` were added in Step 8.48; the first seven
+# keep their order.
+_NESTED_SCHEMA_POSITIONS: tuple[tuple[str, str], ...] = (
+    ("map", "properties"),
+    ("single", "items"),
+    ("single", "additionalProperties"),
+    ("list", "allOf"),
+    ("list", "anyOf"),
+    ("list", "oneOf"),
+    ("single", "not"),
+    ("list", "prefixItems"),
+    ("map", "patternProperties"),
+    ("map", "dependentSchemas"),
+    ("map", "$defs"),
+    ("single", "contains"),
+    ("single", "propertyNames"),
+    ("single", "if"),
+    ("single", "then"),
+    ("single", "else"),
+    ("single", "unevaluatedProperties"),
+    ("single", "unevaluatedItems"),
+    ("single", "contentSchema"),
+)
+
+
 def _nested_slots(raw: dict[str, Any]) -> int:
     slots = 0
-    properties = raw.get("properties")
-    if isinstance(properties, dict):
-        slots += len(properties)
-    for keyword in ("allOf", "anyOf", "oneOf"):
+    for kind, keyword in _NESTED_SCHEMA_POSITIONS:
         value = raw.get(keyword)
-        if isinstance(value, list):
-            slots += len(value)
-    for keyword in ("items", "additionalProperties", "not"):
-        if isinstance(raw.get(keyword), dict):
+        if kind == "map":
+            if isinstance(value, dict):
+                slots += len(value)
+        elif kind == "list":
+            if isinstance(value, list):
+                slots += len(value)
+        elif isinstance(value, dict):
             slots += 1
     return slots
 
 
 def _nested_children(raw: dict[str, Any], base: str, path: Any) -> list[tuple[Any, ...]]:
-    """Child schema nodes in the fixed order: properties (sorted by name), items,
-    additionalProperties, allOf, anyOf, oneOf, not. Non-object children are kept
-    out of the stack; they cost nothing beyond the slots already charged."""
+    """Child schema nodes in the fixed order of `_NESTED_SCHEMA_POSITIONS`: properties
+    (sorted by name), items, additionalProperties, allOf, anyOf, oneOf, not, then the
+    keywords added in Step 8.48. Non-object children are kept out of the stack; they
+    cost nothing beyond the slots already charged."""
     children: list[tuple[Any, ...]] = []
-    properties = raw.get("properties")
-    if isinstance(properties, dict):
-        parent = (path, "properties")
-        for name in sorted(key for key in properties if isinstance(key, str)):
-            if isinstance(properties[name], dict):
-                children.append(("node", properties[name], base, (parent, name)))
-    for keyword in ("items", "additionalProperties"):
-        if isinstance(raw.get(keyword), dict):
-            children.append(("node", raw[keyword], base, (path, keyword)))
-    for keyword in ("allOf", "anyOf", "oneOf"):
+    for kind, keyword in _NESTED_SCHEMA_POSITIONS:
         value = raw.get(keyword)
-        if isinstance(value, list):
-            parent = (path, keyword)
-            for index, item in enumerate(value):
-                if isinstance(item, dict):
-                    children.append(("node", item, base, (parent, str(index))))
-    if isinstance(raw.get("not"), dict):
-        children.append(("node", raw["not"], base, (path, "not")))
+        if kind == "map":
+            if isinstance(value, dict):
+                parent = (path, keyword)
+                for name in sorted(key for key in value if isinstance(key, str)):
+                    if isinstance(value[name], dict):
+                        children.append(("node", value[name], base, (parent, name)))
+        elif kind == "list":
+            if isinstance(value, list):
+                parent = (path, keyword)
+                for index, item in enumerate(value):
+                    if isinstance(item, dict):
+                        children.append(("node", item, base, (parent, str(index))))
+        elif isinstance(value, dict):
+            children.append(("node", value, base, (path, keyword)))
     return children
 
 

@@ -12,7 +12,7 @@ import json
 import pathlib
 import random
 from copy import deepcopy
-from typing import Any
+from typing import Any, get_args
 
 import pytest
 from pydantic import ValidationError
@@ -1818,3 +1818,515 @@ def test_the_documented_overhead_of_a_null_applies_per_retained_snapshot_copy(
             "__all__": {"resolved_schemas_by_media_type": {"__all__": {"nested_references"}}}
         }}}}).encode()
     ) == 25 * len(suite.cases)
+
+
+# ---------------------------------------------------------------------------
+# Additional schema keywords (Step 8.48)
+
+# The exact traversal set, in the fixed child order. The first seven are the Step 8.42
+# keywords and keep their order; the others were added in Step 8.48.
+TRAVERSED_POSITIONS = (
+    ("map", "properties"),
+    ("single", "items"),
+    ("single", "additionalProperties"),
+    ("list", "allOf"),
+    ("list", "anyOf"),
+    ("list", "oneOf"),
+    ("single", "not"),
+    ("list", "prefixItems"),
+    ("map", "patternProperties"),
+    ("map", "dependentSchemas"),
+    ("map", "$defs"),
+    ("single", "contains"),
+    ("single", "propertyNames"),
+    ("single", "if"),
+    ("single", "then"),
+    ("single", "else"),
+    ("single", "unevaluatedProperties"),
+    ("single", "unevaluatedItems"),
+    ("single", "contentSchema"),
+)
+ADDED_POSITIONS = TRAVERSED_POSITIONS[7:]
+NOT_TRAVERSED = ("definitions", "additionalItems", "dependencies", "dependentRequired")
+DATA_KEYWORDS = ("example", "examples", "default", "const", "enum", "x-extension", "externalDocs", "xml")
+MISSING_URI = "#/components/schemas/Gone"
+EXTERNAL_URI = "http://example.com/schema.json#/x"
+
+
+def at(kind: str, keyword: str, child: Any, name: str = "k") -> dict[str, Any]:
+    """A schema holding `child` at the schema position (kind, keyword)."""
+    if kind == "map":
+        return {keyword: {name: child}}
+    if kind == "list":
+        return {keyword: [child]}
+    return {keyword: child}
+
+
+def suffix(kind: str, keyword: str, name: str = "k") -> str:
+    return {"map": f"/{keyword}/{name}", "list": f"/{keyword}/0", "single": f"/{keyword}"}[kind]
+
+
+def position_ids(positions: tuple[tuple[str, str], ...]) -> list[str]:
+    return [keyword for _, keyword in positions]
+
+
+def test_the_traversed_keyword_set_is_exact_and_ordered() -> None:
+    assert g._NESTED_SCHEMA_POSITIONS == TRAVERSED_POSITIONS
+    assert len({keyword for _, keyword in TRAVERSED_POSITIONS}) == len(TRAVERSED_POSITIONS)
+    for keyword in NOT_TRAVERSED:
+        assert keyword not in {name for _, name in g._NESTED_SCHEMA_POSITIONS}
+
+
+@pytest.mark.parametrize(("kind", "keyword"), TRAVERSED_POSITIONS, ids=position_ids(TRAVERSED_POSITIONS))
+def test_every_traversed_position_indexes_a_reference_at_its_exact_pointer(
+    kind: str, keyword: str
+) -> None:
+    suite = run({"Root": at(kind, keyword, ref("Tag")), "Tag": STRING})
+
+    assert entries_of(suite) == [
+        (f"{ROOT_POINTER}{suffix(kind, keyword)}", TAG_POINTER, False)
+    ]
+    nested = nested_of(suite)
+    assert nested is not None and nested.complete and nested.unresolved == 0
+    assert suite.diagnostics == ()
+
+
+@pytest.mark.parametrize("keyword", NOT_TRAVERSED)
+@pytest.mark.parametrize("shape", ["schema", "map", "list"])
+def test_known_untraversed_keywords_are_not_searched(keyword: str, shape: str) -> None:
+    value = {
+        "schema": ref("Tag"),
+        "map": {"k": ref("Tag")},
+        "list": [ref("Tag")],
+    }[shape]
+
+    suite = run({"Root": {keyword: value}, "Tag": STRING})
+
+    nested = nested_of(suite)
+    assert nested is not None
+    assert nested.references == () and nested.unresolved == 0 and nested.complete
+    assert suite.diagnostics == ()
+
+
+def test_added_keywords_follow_the_first_seven_in_the_fixed_order() -> None:
+    schemas: dict[str, Any] = {"Root": {}, "Tag": STRING}
+    expected: list[tuple[str, str, bool]] = []
+    # Built in reverse so the document order is the opposite of the traversal order.
+    for kind, keyword in reversed(TRAVERSED_POSITIONS):
+        schemas["Root"].update(at(kind, keyword, ref("Tag")))
+    for kind, keyword in TRAVERSED_POSITIONS:
+        expected.append((f"{ROOT_POINTER}{suffix(kind, keyword)}", TAG_POINTER, False))
+
+    suite = run(schemas)
+
+    assert entries_of(suite) == expected
+    assert nested_of(suite).complete is True  # type: ignore[union-attr]
+
+
+@pytest.mark.parametrize("keyword", ["patternProperties", "dependentSchemas", "$defs"])
+def test_map_names_are_sorted_escaped_and_independent_of_insertion_order(keyword: str) -> None:
+    names = ["", "a/b", "a~b", "~1", "zeta", "Beta", "^x-.*$"]
+    forward = {"Root": {keyword: {n: ref("Tag") for n in names}}, "Tag": STRING}
+    backward = {"Root": {keyword: {n: ref("Tag") for n in reversed(names)}}, "Tag": STRING}
+
+    one, two = run(forward), run(backward)
+
+    escaped = lambda name: name.replace("~", "~0").replace("/", "~1")  # noqa: E731
+    assert [e[0] for e in entries_of(one)] == [
+        f"{ROOT_POINTER}/{keyword}/{escaped(name)}" for name in sorted(names)
+    ]
+    assert entries_of(one) == entries_of(two)
+    assert nested_of(one) == nested_of(two)
+
+
+def test_prefix_items_use_stable_list_indexes_and_skip_non_objects() -> None:
+    schemas = {
+        "Root": {"prefixItems": [True, ref("Tag"), "x", None, ref("Tag"), [1], 3]},
+        "Tag": STRING,
+    }
+
+    assert [e[0] for e in entries_of(run(schemas))] == [
+        f"{ROOT_POINTER}/prefixItems/1",
+        f"{ROOT_POINTER}/prefixItems/4",
+    ]
+
+
+@pytest.mark.parametrize("keyword", ["patternProperties", "dependentSchemas", "$defs"])
+def test_map_values_that_are_not_objects_are_skipped(keyword: str) -> None:
+    schemas = {
+        "Root": {keyword: {"a": True, "b": ref("Tag"), "c": [1], "d": "x", "e": None}},
+        "Tag": STRING,
+    }
+
+    assert [e[0] for e in entries_of(run(schemas))] == [f"{ROOT_POINTER}/{keyword}/b"]
+
+
+@pytest.mark.parametrize(("kind", "keyword"), ADDED_POSITIONS, ids=position_ids(ADDED_POSITIONS))
+def test_a_value_of_the_wrong_shape_is_skipped(kind: str, keyword: str) -> None:
+    scalars: list[Any] = [True, False, "x", 3, None]
+    wrong = {
+        "map": [*scalars, [ref("Tag")]],
+        "list": [*scalars, {"k": ref("Tag")}],
+        "single": [*scalars, [ref("Tag")]],
+    }[kind]
+
+    for value in wrong:
+        nested = nested_of(run({"Root": {keyword: value}, "Tag": STRING}))
+
+        assert nested is not None, value
+        assert nested.references == () and nested.unresolved == 0 and nested.complete, value
+
+
+@pytest.mark.parametrize("keyword", ["patternProperties", "dependentSchemas", "$defs"])
+def test_a_map_name_is_a_name_not_a_reference(keyword: str) -> None:
+    schemas = {
+        "Root": {keyword: {"$ref": ref("Tag"), "k": STRING}},
+        "Tag": STRING,
+    }
+
+    suite = run(schemas)
+
+    # The value stored under the name "$ref" is a schema, its own `$ref` is the holder.
+    assert entries_of(suite) == [(f"{ROOT_POINTER}/{keyword}/$ref", TAG_POINTER, False)]
+    assert nested_of(suite).unresolved == 0  # type: ignore[union-attr]
+
+
+def test_dependent_required_is_not_a_schema_position() -> None:
+    suite = run({"Root": {"dependentRequired": {"a": ["$ref"], "b": []}}})
+
+    nested = nested_of(suite)
+    assert nested is not None and nested.references == () and nested.unresolved == 0
+
+
+def data_value(data: str, target: str) -> Any:
+    """The value of the data keyword `data`, holding a `$ref`-shaped object."""
+    payload: Any = {"$ref": target}
+    return {
+        "example": payload,
+        "examples": [payload],
+        "default": payload,
+        "const": payload,
+        "enum": [payload],
+        "x-extension": {"$ref": target, "properties": {"a": {"$ref": target}}},
+        "externalDocs": {"url": "https://example.com", "$ref": target},
+        "xml": {"name": "n", "$ref": target},
+    }[data]
+
+
+@pytest.mark.parametrize("data", DATA_KEYWORDS)
+@pytest.mark.parametrize("target", [TAG_URI, MISSING_URI, EXTERNAL_URI])
+def test_reference_shaped_data_is_not_a_schema_reference(data: str, target: str) -> None:
+    suite = run({"Root": {"type": "object", data: data_value(data, target)}, "Tag": STRING})
+
+    nested = nested_of(suite)
+    assert nested is not None
+    assert nested.references == () and nested.unresolved == 0 and nested.complete
+    assert suite.diagnostics == ()
+
+
+@pytest.mark.parametrize(("kind", "keyword"), TRAVERSED_POSITIONS, ids=position_ids(TRAVERSED_POSITIONS))
+@pytest.mark.parametrize("data", DATA_KEYWORDS)
+@pytest.mark.parametrize("target", [TAG_URI, MISSING_URI, EXTERNAL_URI])
+def test_reference_shaped_data_inside_a_traversed_schema_is_not_a_reference(
+    kind: str, keyword: str, data: str, target: str
+) -> None:
+    inner = {"type": "string", data: data_value(data, target)}
+
+    suite = run({"Root": at(kind, keyword, inner), "Tag": STRING})
+
+    nested = nested_of(suite)
+    assert nested is not None
+    assert nested.references == () and nested.unresolved == 0 and nested.complete
+    assert suite.diagnostics == ()
+
+
+@pytest.mark.parametrize(("kind", "keyword"), ADDED_POSITIONS, ids=position_ids(ADDED_POSITIONS))
+def test_traversal_continues_below_an_added_position(kind: str, keyword: str) -> None:
+    inner = {"properties": {"a": ref("Tag")}, "items": ref("Tag")}
+
+    suite = run({"Root": at(kind, keyword, inner), "Tag": STRING})
+
+    base = f"{ROOT_POINTER}{suffix(kind, keyword)}"
+    assert [e[0] for e in entries_of(suite)] == [f"{base}/properties/a", f"{base}/items"]
+
+
+@pytest.mark.parametrize(("kind", "keyword"), ADDED_POSITIONS, ids=position_ids(ADDED_POSITIONS))
+def test_recursion_through_an_added_position_is_structural(kind: str, keyword: str) -> None:
+    suite = run({"Root": at(kind, keyword, ref("Root"))})
+
+    assert entries_of(suite) == [(f"{ROOT_POINTER}{suffix(kind, keyword)}", ROOT_POINTER, True)]
+    assert nested_of(suite).unresolved == 0  # type: ignore[union-attr]
+    assert suite.diagnostics == ()
+
+
+@pytest.mark.parametrize(("kind", "keyword"), ADDED_POSITIONS, ids=position_ids(ADDED_POSITIONS))
+@pytest.mark.parametrize("target", [MISSING_URI, EXTERNAL_URI])
+def test_an_unresolvable_reference_under_an_added_position_is_unresolved(
+    kind: str, keyword: str, target: str
+) -> None:
+    suite = run({"Root": at(kind, keyword, {"$ref": target})})
+
+    nested = nested_of(suite)
+    assert nested is not None
+    assert nested.references == () and nested.unresolved == 1 and nested.complete
+    [diagnostic] = suite.diagnostics
+    assert diagnostic.code == CODE_UNRESOLVED
+    assert diagnostic.source_pointer == f"{ROOT_POINTER}{suffix(kind, keyword)}"
+
+
+@pytest.mark.parametrize(("kind", "keyword"), ADDED_POSITIONS, ids=position_ids(ADDED_POSITIONS))
+def test_a_sibling_of_a_nested_reference_is_still_a_failure(kind: str, keyword: str) -> None:
+    holder = {"$ref": TAG_URI, "if": {"type": "string"}}
+
+    suite = run({"Root": at(kind, keyword, holder), "Tag": STRING})
+
+    nested = nested_of(suite)
+    assert nested is not None and nested.references == () and nested.unresolved == 1
+    [diagnostic] = suite.diagnostics
+    assert diagnostic.code == CODE_UNRESOLVED
+
+
+def test_an_alias_chain_under_an_added_position_records_every_hop() -> None:
+    schemas = {"Root": {"if": ref("A")}, "A": ref("B"), "B": STRING}
+
+    [entry] = nested_of(run(schemas)).references  # type: ignore[union-attr]
+
+    assert entry.source_pointer == f"{ROOT_POINTER}/if"
+    assert entry.reference_chain == ("#/components/schemas/A", "#/components/schemas/B")
+    assert entry.target_pointer == "/components/schemas/B"
+
+
+def test_the_declared_and_the_resolved_schema_are_unchanged_by_the_new_positions() -> None:
+    root = {
+        "$defs": {"d": ref("Tag")},
+        "patternProperties": {"^a": ref("Tag")},
+        "if": ref("Tag"),
+        "example": {"$ref": TAG_URI},
+    }
+    before = deepcopy(root)
+
+    suite = run({"Root": root, "Tag": STRING})
+
+    [snapshot] = snapshots_of(suite)
+    assert snapshot.resolved.raw == before
+    assert root == before
+
+
+# --- exact slot and work accounting -----------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("raw", "slots"),
+    [
+        ({}, 0),
+        ({"patternProperties": {"a": STRING, "b": True, "c": 1}}, 3),
+        ({"dependentSchemas": {"a": STRING}}, 1),
+        ({"$defs": {"a": STRING, "b": STRING}}, 2),
+        ({"prefixItems": [STRING, True, "x", None]}, 4),
+        *[({keyword: STRING}, 1) for _, keyword in TRAVERSED_POSITIONS if _ == "single"],
+        *[({keyword: True}, 0) for _, keyword in TRAVERSED_POSITIONS if _ == "single"],
+        # A value of the wrong shape adds nothing.
+        ({"patternProperties": [STRING], "prefixItems": {"a": STRING}, "if": [STRING]}, 0),
+        # Data keywords are never slots.
+        ({"example": {"a": STRING}, "default": [STRING], "enum": [STRING], "x-a": STRING}, 0),
+        (
+            {
+                "properties": {"a": STRING},
+                "items": STRING,
+                "allOf": [STRING, STRING],
+                "if": STRING,
+                "$defs": {"d": STRING},
+                "prefixItems": [STRING],
+            },
+            7,
+        ),
+    ],
+)
+def test_slots_are_counted_exactly_per_position(raw: dict[str, Any], slots: int) -> None:
+    assert g._nested_slots(raw) == slots
+
+
+@pytest.mark.parametrize(("kind", "keyword"), ADDED_POSITIONS, ids=position_ids(ADDED_POSITIONS))
+def test_closure_work_boundary_for_a_reference_under_an_added_position_is_exact(
+    monkeypatch: pytest.MonkeyPatch, kind: str, keyword: str
+) -> None:
+    # Root (1 + 1 slot) + holder (1) + attempt (1) + Tag (1 + 0 slots) = 5 units.
+    schemas = {"Root": at(kind, keyword, ref("Tag")), "Tag": STRING}
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 5)
+    complete = nested_of(run(schemas))
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 4)
+    cut = nested_of(run(schemas))
+
+    assert complete is not None and complete.complete and len(complete.references) == 1
+    assert cut is not None and not cut.complete and len(cut.references) == 1
+    assert cut.stop == NestedResponseStop(
+        reason="closure_work", source_pointer=TAG_POINTER, reference_uri=None
+    )
+
+
+@pytest.mark.parametrize(("kind", "keyword"), ADDED_POSITIONS, ids=position_ids(ADDED_POSITIONS))
+def test_closure_work_boundary_without_a_reference_is_exact(
+    monkeypatch: pytest.MonkeyPatch, kind: str, keyword: str
+) -> None:
+    # Root (1 + 1 slot) + the child (1) = 3 units, no `$ref` at all.
+    schemas = {"Root": at(kind, keyword, STRING)}
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 3)
+    complete = nested_of(run(schemas))
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 2)
+    cut = nested_of(run(schemas))
+
+    assert complete is not None and complete.complete
+    assert cut is not None and not cut.complete
+    assert cut.stop == NestedResponseStop(
+        reason="closure_work",
+        source_pointer=f"{ROOT_POINTER}{suffix(kind, keyword)}",
+        reference_uri=None,
+    )
+
+
+@pytest.mark.parametrize("keyword", ["patternProperties", "dependentSchemas", "$defs"])
+def test_a_wide_added_map_is_charged_before_its_children_are_listed(
+    monkeypatch: pytest.MonkeyPatch, keyword: str
+) -> None:
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 50)
+    schemas = {"Root": {keyword: {f"p{i}": STRING for i in range(100)}}}
+
+    nested = nested_of(run(schemas))
+
+    assert nested is not None
+    assert nested.stop == NestedResponseStop(
+        reason="closure_work", source_pointer=ROOT_POINTER, reference_uri=None
+    )
+
+
+@pytest.mark.parametrize("keyword", ["patternProperties", "dependentSchemas", "$defs"])
+@pytest.mark.parametrize(("limit", "complete"), [(7, True), (6, False)])
+def test_added_map_work_is_exact_and_stops_at_the_last_sorted_name(
+    monkeypatch: pytest.MonkeyPatch, keyword: str, limit: int, complete: bool
+) -> None:
+    # Root (1 + 3 slots) + three nodes (1 each) = 7 units.
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", limit)
+    schemas = {"Root": {keyword: {"z": STRING, "x": STRING, "y": STRING}}}
+
+    nested = nested_of(run(schemas))
+
+    assert nested is not None and nested.complete is complete
+    if not complete:
+        assert nested.stop == NestedResponseStop(
+            reason="closure_work",
+            source_pointer=f"{ROOT_POINTER}/{keyword}/z",
+            reference_uri=None,
+        )
+
+
+@pytest.mark.parametrize(("limit", "complete"), [(7, True), (6, False)])
+def test_prefix_items_work_is_exact_and_stops_at_the_last_index(
+    monkeypatch: pytest.MonkeyPatch, limit: int, complete: bool
+) -> None:
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", limit)
+
+    nested = nested_of(run({"Root": {"prefixItems": [STRING, STRING, STRING]}}))
+
+    assert nested is not None and nested.complete is complete
+    if not complete:
+        assert nested.stop == NestedResponseStop(
+            reason="closure_work", source_pointer=f"{ROOT_POINTER}/prefixItems/2", reference_uri=None
+        )
+
+
+def test_a_schema_without_the_new_keywords_costs_the_same_work_as_before(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The 8.42 boundary: Root (1 + 7 slots) + seven nodes (1 each) = 15 units.
+    schemas = {
+        "Root": {
+            "properties": {"a": STRING},
+            "items": STRING,
+            "additionalProperties": STRING,
+            "allOf": [STRING],
+            "anyOf": [STRING],
+            "oneOf": [STRING],
+            "not": STRING,
+        }
+    }
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 15)
+    complete = nested_of(run(schemas))
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 14)
+    cut = nested_of(run(schemas))
+
+    assert complete is not None and complete.complete
+    assert cut is not None and not cut.complete
+    assert cut.stop is not None and cut.stop.source_pointer == f"{ROOT_POINTER}/not"
+
+
+def test_suite_work_counts_the_added_positions(monkeypatch: pytest.MonkeyPatch) -> None:
+    schemas = {"Root": {"if": STRING}}  # 1 + 1 slot + 1 node = 3 units
+    monkeypatch.setattr(g, "_NESTED_SUITE_WORK", 3)
+    complete = nested_of(run(schemas))
+    monkeypatch.setattr(g, "_NESTED_SUITE_WORK", 2)
+    cut = nested_of(run(schemas))
+
+    assert complete is not None and complete.complete
+    assert cut is not None and not cut.complete
+    assert cut.stop is not None and cut.stop.reason == "suite_work"
+
+
+def test_unresolved_is_a_lower_bound_when_the_index_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schemas = {"Root": {"properties": {"a": ref("Gone"), "b": ref("Gone2")}}}
+    # Root (1 + 2 slots) + a: holder + failed lookup (2) + b: holder (1) = 6 units;
+    # the lookup of `b` is refused, so one of the two failures is counted.
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 6)
+    cut = nested_of(run(schemas))
+    monkeypatch.setattr(g, "_NESTED_CLOSURE_WORK", 7)
+    complete = nested_of(run(schemas))
+
+    assert cut is not None and not cut.complete and cut.unresolved == 1
+    assert complete is not None and complete.complete and complete.unresolved == 2
+
+
+# --- stop reasons and serialization are unchanged ---------------------------
+
+
+def test_the_stop_reasons_are_unchanged() -> None:
+    reasons = NestedResponseStop.model_fields["reason"].annotation
+    assert get_args(reasons) == REASONS
+
+
+def test_a_nested_index_with_the_new_positions_round_trips_through_json() -> None:
+    schemas = {
+        "Root": {
+            "if": ref("Tag"),
+            "$defs": {"d": ref("Tag")},
+            "prefixItems": [ref("Gone")],
+        },
+        "Tag": STRING,
+    }
+    suite = run(schemas)
+
+    again = GeneratedTestSuite.model_validate_json(suite.model_dump_json())
+
+    assert again == suite
+    assert nested_of(again) == nested_of(suite)
+    assert nested_of(suite).unresolved == 1  # type: ignore[union-attr]
+
+
+def test_the_added_positions_do_not_depend_on_document_key_order() -> None:
+    keys = [keyword for _, keyword in ADDED_POSITIONS]
+    forward = {"Root": {}, "Tag": STRING}
+    backward = {"Root": {}, "Tag": STRING}
+    for kind, keyword in ADDED_POSITIONS:
+        forward["Root"].update(at(kind, keyword, ref("Tag"), "k"))
+    for kind, keyword in reversed(ADDED_POSITIONS):
+        backward["Root"].update(at(kind, keyword, ref("Tag"), "k"))
+    assert list(forward["Root"]) != list(backward["Root"]) and len(keys) == len(forward["Root"])
+
+    one, two = run(forward), run(backward)
+
+    assert entries_of(one) == entries_of(two)
+    assert nested_of(one) == nested_of(two)
+    # The index is serialized identically; only the declared schema keeps document order.
+    assert snapshots_of(one)[0].nested_references.model_dump_json() == (  # type: ignore[union-attr]
+        snapshots_of(two)[0].nested_references.model_dump_json()  # type: ignore[union-attr]
+    )
