@@ -704,9 +704,13 @@ def budget_codes(suite: GeneratedTestSuite) -> list[str]:
 def test_the_case_limit_drops_the_whole_step_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
     parameters = [param("n", {"type": "integer", "minimum": 1, "maximum": 9})]
     free = suite_of(parameters)
-    assert [c.violated_constraint for c in free.cases] == [None, "required_parameter", "minimum", "maximum", "type"]
+    # The last case is the valid edge `maximum: 9` of the parameter (Step 8.52).
+    assert [c.violated_constraint for c in free.cases] == [
+        None, "required_parameter", "minimum", "maximum", "type", None,
+    ]
 
-    # Room for the baseline, the omission case and two of the three new cases.
+    # Room for the baseline, the omission case and two of the three new cases: the
+    # step is dropped as a whole, and an exhausted endpoint runs no later step.
     monkeypatch.setattr(g, "_MAX_ENDPOINT_CASES", 4)
     limited = suite_of(parameters)
 
@@ -726,11 +730,13 @@ def test_the_suite_case_limit_drops_the_whole_step(monkeypatch: pytest.MonkeyPat
 
 
 def test_a_step_that_fits_the_limit_keeps_all_its_cases(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(g, "_MAX_ENDPOINT_CASES", 5)
+    monkeypatch.setattr(g, "_MAX_ENDPOINT_CASES", 6)
 
     suite = suite_of([param("n", {"type": "integer", "minimum": 1, "maximum": 9})])
 
-    assert [c.violated_constraint for c in suite.cases] == [None, "required_parameter", "minimum", "maximum", "type"]
+    assert [c.violated_constraint for c in suite.cases] == [
+        None, "required_parameter", "minimum", "maximum", "type", None,
+    ]
     assert suite.diagnostics == ()
 
 
@@ -759,7 +765,10 @@ def test_the_diagnostic_limit_admits_a_prefix_and_keeps_the_cases(monkeypatch: p
     suite = suite_of(parameters)
 
     assert diagnostics_of(suite) == [(CODE, "/paths/~1items/get/parameters/0/schema/minLength")]
-    assert [c.violated_constraint for c in suite.cases] == [None, "required_parameter", "required_parameter", "minimum", "type"]
+    assert [c.violated_constraint for c in suite.cases] == [
+        None, "required_parameter", "required_parameter", "minimum", "type", None,
+    ]  # the last one is the valid edge `maxLength: 100` (Step 8.52); a query `minLength: 0`
+    # gets no empty edge without `allowEmptyValue`
 
 
 def test_an_exhausted_expansion_limit_leaves_no_partial_cases(monkeypatch: pytest.MonkeyPatch) -> None:

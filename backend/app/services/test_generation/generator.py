@@ -481,6 +481,10 @@ def _negative_steps(
         # priority under the case limits.
         ("numeric_valid_edge", lambda: _numeric_valid_edge_cases(endpoint, positive, api)),
         ("string_valid_edge", lambda: _string_valid_edge_cases(endpoint, positive, api)),
+        (
+            "parameter_valid_edge",
+            lambda: _parameter_valid_edge_cases(endpoint, positive, api),
+        ),
     )
 
 
@@ -3683,6 +3687,197 @@ def _string_valid_edge_cases(
     return tuple(cases), ()
 
 
+def _parameter_valid_edge_cases(
+    endpoint: Endpoint, positive: GeneratedTestCase, api: ApiModel
+) -> tuple[tuple[GeneratedTestCase, ...], tuple[GenerationDiagnostic, ...]]:
+    """One positive case per distinct valid boundary value of a scalar parameter.
+
+    Only parameters that the baseline holds (required and path parameters) are
+    eligible. Each case replaces the value of one parameter, in place, with the
+    value at or just inside one of its declared bounds (integer and number:
+    ``minimum``, ``maximum`` and the exclusive bounds; string: ``minLength`` and
+    ``maxLength``). The value must satisfy the whole parameter schema. Every other
+    parameter, the body, the security and the response expectations are copied.
+    Numeric edges reuse the body logic (effective-bound ownership, lattice
+    candidates, ``valid_boundary_no_safe_candidate``); a string edge that cannot
+    be built is skipped without a diagnostic, as for bodies. A path parameter
+    never gets an empty string, and a query parameter only when its resolved
+    Parameter Object has ``allowEmptyValue: true``.
+    """
+    version = api.openapi_version
+    root = _endpoint_pointer(endpoint)
+    cases: list[GeneratedTestCase] = []
+    diagnostics: list[GenerationDiagnostic] = []
+
+    for index, endpoint_entry in enumerate(endpoint.parameters):
+        pointer = _child(root, "parameters", str(index))
+        if not isinstance(endpoint_entry, (Parameter, ParameterReference)):
+            continue
+        try:
+            entry, declaration, followed = _resolve_parameter(endpoint_entry, api, pointer)
+        except _UnsupportedOperation:
+            continue
+        if entry.location == "header" and entry.name.lower() in _RESERVED_HEADER_NAMES:
+            continue
+        matches = [
+            position
+            for position, value in enumerate(positive.parameters)
+            if value.name == entry.name and value.location == entry.location
+        ]
+        if len(matches) != 1 or (not entry.required and entry.location != "path"):
+            continue
+        if entry.schema is None or entry.content is not None:
+            continue
+
+        schema_pointer = _child(declaration, "schema")
+        meter = _validation_meter(schema_pointer)
+        try:
+            raw, resolved_pointer, schema_followed = _follow_schema_reference(
+                entry.schema.raw, schema_pointer
+            )
+            scalar = _parameter_scalar_type(raw, version, resolved_pointer)
+            if scalar is None or scalar[0] not in ("integer", "number", "string"):
+                continue
+            checked = _check_schema(raw, version, resolved_pointer, "request", 0, meter)
+        except _UnsupportedOperation:
+            continue
+        if not isinstance(checked, dict):
+            continue
+        kind = scalar[0]
+        # A baseline value is already a valid value of a const or enum schema.
+        if "const" in raw or "enum" in raw:
+            continue
+        original = positive.parameters[matches[0]].value
+        if kind == "string":
+            if not isinstance(original, str):
+                continue
+            constraints: tuple[str, ...] = tuple(
+                item for item in _STRING_EDGE_CONSTRAINTS if item in raw
+            )
+        else:
+            if isinstance(original, bool) or not isinstance(original, (int, float)):
+                continue
+            constraints = _NUMERIC_EDGE_CONSTRAINTS
+        numeric_schema = raw if isinstance(raw["type"], str) else {**raw, "type": kind}
+
+        seen: set[str] = set()
+        for constraint in constraints:
+            keyword_pointer = _child(resolved_pointer, constraint)
+            if kind == "string":
+                length = raw[constraint]
+                if not _bounded_int(length) or length > _MAX_COLLECTION_SIZE:
+                    continue
+                if length == 0 and (
+                    entry.location == "path"  # an empty path segment names no resource
+                    # An empty query value is only valid where allowEmptyValue is true.
+                    or (entry.location == "query" and entry.allow_empty_value is not True)
+                ):
+                    continue
+                if len(original) == length:
+                    continue
+                candidate: Any = "x" * length
+                candidate_key = str(length)
+                variant_kind = "string"
+            else:
+                if _active_numeric_bound(numeric_schema, constraint, version) is None:
+                    continue
+                # A weaker bound on the same side defines no edge of its own.
+                if constraint not in _edge_bound_owners(numeric_schema, version):
+                    continue
+                result = _numeric_edge_candidate(numeric_schema, constraint, version)
+                if result is None:
+                    diagnostics.append(
+                        GenerationDiagnostic(
+                            code=_VALID_EDGE_CODE,
+                            message=(
+                                f"No deterministic numeric value at or just inside "
+                                f"'{constraint}' of the {entry.location} parameter "
+                                f"'{entry.name}' satisfies the other supported "
+                                "constraints; no valid boundary case was generated."
+                            ),
+                            endpoint_path=endpoint.path,
+                            endpoint_method=endpoint.method,
+                            source_pointer=keyword_pointer,
+                            reference_uri=None,
+                        )
+                    )
+                    continue
+                candidate, candidate_key = result
+                if _equal(candidate, original):
+                    continue
+                variant_kind = "numeric"
+            if candidate_key in seen:
+                continue
+            try:
+                valid = _matches(
+                    checked, candidate, version, "request", 0, resolved_pointer, meter
+                )
+            except _UnsupportedOperation:
+                continue
+            if not valid:
+                if kind != "string":
+                    diagnostics.append(
+                        GenerationDiagnostic(
+                            code=_VALID_EDGE_CODE,
+                            message=(
+                                f"The valid boundary case for '{constraint}' of the "
+                                f"{entry.location} parameter '{entry.name}' was not "
+                                "generated: the value does not satisfy the parameter "
+                                "schema."
+                            ),
+                            endpoint_path=endpoint.path,
+                            endpoint_method=endpoint.method,
+                            source_pointer=keyword_pointer,
+                            reference_uri=None,
+                        )
+                    )
+                continue
+
+            seen.add(candidate_key)
+            changed = GeneratedParameterValue(
+                name=entry.name,
+                location=entry.location,
+                value=candidate,
+                provenance=tuple(
+                    dict.fromkeys(
+                        (
+                            pointer,
+                            *followed,
+                            schema_pointer,
+                            *schema_followed,
+                            resolved_pointer,
+                            keyword_pointer,
+                        )
+                    )
+                ),
+            )
+            values = [deepcopy(value) for value in positive.parameters]
+            values[matches[0]] = changed
+            variant = (
+                f"parameter-{variant_kind}-valid-edge:{entry.location}:"
+                f"{len(entry.name)}:{entry.name}:{constraint}:{candidate_key}"
+            )
+            cases.append(
+                _counted_case(
+                    case_id=build_case_id("positive", endpoint.path, endpoint.method, variant),
+                    category="positive",
+                    path=positive.path,
+                    method=positive.method,
+                    parameters=tuple(values),
+                    request_body=deepcopy(positive.request_body),
+                    security=deepcopy(positive.security),
+                    response_expectations=deepcopy(positive.response_expectations),
+                    provenance=(
+                        *positive.provenance,
+                        *changed.provenance,
+                        f"valid_boundary_edge:{constraint}:parameter:"
+                        f"{entry.location}:{entry.name}",
+                    ),
+                )
+            )
+    return tuple(cases), tuple(diagnostics)
+
+
 def _active_numeric_bound(
     schema: dict[str, Any], constraint: str, version: str
 ) -> Decimal | None:
@@ -3938,6 +4133,8 @@ def _resolve_parameter(
     Returns the Parameter, the pointer of its declaration (the endpoint entry
     for an inline parameter, the component for a referenced one) and the
     reference URIs followed, in order.
+    Each followed reference is charged to the expansion budget (one unit per hop,
+    after the target is found); an exhausted budget raises _BudgetExhausted.
     """
     if isinstance(entry, Parameter):
         return entry, pointer, ()
@@ -3976,6 +4173,8 @@ def _resolve_parameter(
                 pointer,
                 uri,
             )
+        # Each followed hop is one reference expansion, like a schema reference hop.
+        _charge_expansion(declaration, uri)
         declaration = _pointer("components", "parameters", name)
         current = target
     return current, declaration, tuple(followed)
