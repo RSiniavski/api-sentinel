@@ -473,6 +473,10 @@ def _negative_steps(
         ("required_request_body", required_request_body),
         ("enum_const", lambda: _enum_const_negative_cases(endpoint, positive, api)),
         ("array_bounds", lambda: _array_bound_negative_cases(endpoint, positive, api)),
+        (
+            "parameter_constraints",
+            lambda: _parameter_constraint_negative_cases(endpoint, positive, api),
+        ),
         # Positive valid-edge cases come last, so every negative case keeps its
         # priority under the case limits.
         ("numeric_valid_edge", lambda: _numeric_valid_edge_cases(endpoint, positive, api)),
@@ -706,6 +710,290 @@ def _required_parameter_negative_cases(
             )
         )
     return tuple(cases)
+
+
+_PARAMETER_CONSTRAINT_CODE = "parameter_negative_no_safe_candidate"
+_PARAMETER_NUMERIC_CONSTRAINTS = ("minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum")
+_PARAMETER_SCALAR_TYPES = ("string", "integer", "number", "boolean")
+
+
+def _parameter_scalar_type(
+    raw: Any, version: str, pointer: str
+) -> tuple[str, tuple[str, ...]] | None:
+    """The single non-null scalar type of a parameter schema, with its type set.
+
+    A 3.1 `["T", "null"]` list gives T. A null-only schema, a typeless schema, a
+    schema of an unsupported type form or union, and object or array schemas give
+    None: the baseline reports what it can, and no negative case is generated.
+    """
+    if not isinstance(raw, dict) or "type" not in raw:
+        return None
+    try:
+        types = _types(raw["type"], version, _child(pointer, "type"))
+    except _UnsupportedOperation:
+        return None
+    base = [item for item in types if item != "null"]
+    if len(base) != 1 or base[0] not in _PARAMETER_SCALAR_TYPES:
+        return None
+    return base[0], types
+
+
+def _parameter_wrong_type_candidate(
+    schema: dict[str, Any], kind: str, version: str
+) -> Any | None:
+    """Return a value that breaks only ``type`` of a scalar parameter schema.
+
+    The value must fail the full schema and pass the schema without ``type`` (and
+    the 3.0 ``nullable`` flag), so ``enum``, ``const`` and every other supported
+    keyword still hold. Members of ``const``/``enum`` of another type are the only
+    values that can satisfy them, so they come first. A string that the wire would
+    read as a value of the declared type (``"5"``, ``"true"``, ``"null"``) is no
+    violation and is never used.
+    """
+    # `format` of an integer or number (`int32`, `float`, ...) only describes numbers,
+    # so it does not apply to a value of another type; it is not a real constraint here.
+    ignored = ("type", "nullable", "format") if kind in ("integer", "number") else ("type", "nullable")
+    others = {key: item for key, item in schema.items() if key not in ignored}
+    pool: list[Any] = []
+    if "const" in schema:
+        pool.append(schema["const"])
+    if isinstance(schema.get("enum"), list):
+        pool.extend(schema["enum"])
+    pool.append("wrong-type")
+    for candidate in pool:
+        if type(candidate) not in (str, int, float, bool):
+            continue
+        if isinstance(candidate, str) and _reads_as_type(candidate, kind):
+            continue
+        try:
+            if _matches(schema, candidate, version, "request", 0):
+                continue
+            if _matches(others, candidate, version, "request", 0):
+                return candidate
+        except _UnsupportedOperation:
+            return None
+    return None
+
+
+_WIRE_NUMBER = re.compile(r"[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?")
+
+
+def _reads_as_type(text: str, kind: str) -> bool:
+    """Whether a parameter string is a wire spelling of the declared scalar type.
+
+    ``null`` (any case) always is. ``boolean``: ``true`` or ``false`` (any case).
+    ``number``: a decimal literal, optional sign, digits with an optional fraction
+    or only a fraction, and an optional exponent (``5``, ``2.5``, ``.5``, ``1e3``);
+    ``nan`` and ``inf`` are not numbers. ``integer``: such a literal whose value
+    is integral (``5``, ``-3``, ``5.0``, ``1e2``), so ``2.5`` is not an integer.
+    """
+    text = text.strip()
+    if text.lower() == "null":
+        return True
+    if kind == "boolean":
+        return text.lower() in {"true", "false"}
+    if _WIRE_NUMBER.fullmatch(text) is None:
+        return False
+    if kind == "integer":
+        value = Decimal(text)
+        return value == value.to_integral_value()
+    return True
+
+
+def _parameter_constraint_negative_cases(
+    endpoint: Endpoint, positive: GeneratedTestCase, api: ApiModel
+) -> tuple[tuple[GeneratedTestCase, ...], tuple[GenerationDiagnostic, ...]]:
+    """Violate one constraint of one scalar parameter per case, in declaration order.
+
+    A required or path parameter has a value in the baseline, which the case
+    replaces. An optional parameter is omitted from the baseline, so the case
+    adds its invalid value at the parameter's declaration position. Every other
+    parameter, the body, the security and the response expectations are copied.
+    Parameters the baseline did not support or already diagnosed (a reserved
+    header, an unsupported schema, a union) are skipped without a diagnostic of
+    their own. Wrong-type cases are limited to integer, number and boolean: every
+    JSON value of another type has a string form that is a valid string.
+    """
+    version = api.openapi_version
+    root = _endpoint_pointer(endpoint)
+    cases: list[GeneratedTestCase] = []
+    diagnostics: list[GenerationDiagnostic] = []
+    baseline_before = 0  # declared parameters, so far, that the baseline holds
+
+    for index, endpoint_entry in enumerate(endpoint.parameters):
+        pointer = _child(root, "parameters", str(index))
+        if not isinstance(endpoint_entry, (Parameter, ParameterReference)):
+            continue
+        try:
+            entry, declaration, followed = _resolve_parameter(endpoint_entry, api, pointer)
+        except _UnsupportedOperation:
+            continue
+        matches = [
+            position
+            for position, value in enumerate(positive.parameters)
+            if value.name == entry.name and value.location == entry.location
+        ]
+        insert_at = baseline_before
+        if matches:
+            baseline_before += 1
+        if entry.location == "header" and entry.name.lower() in _RESERVED_HEADER_NAMES:
+            continue
+        optional = not entry.required and entry.location != "path"
+        if (optional and matches) or (not optional and len(matches) != 1):
+            continue
+        if entry.schema is None or entry.content is not None:
+            continue
+
+        schema_pointer = _child(declaration, "schema")
+        try:
+            raw, resolved_pointer, schema_followed = _follow_schema_reference(
+                entry.schema.raw, schema_pointer
+            )
+            scalar = _parameter_scalar_type(raw, version, resolved_pointer)
+            if scalar is None:
+                continue
+            _check_schema(raw, version, resolved_pointer, "request", 0)
+        except _UnsupportedOperation:
+            continue
+        kind, allowed_types = scalar
+
+        targets: list[tuple[str, Any]] = []
+
+        def add_target(constraint: str, candidate: Any) -> None:
+            if candidate is None:
+                diagnostics.append(
+                    GenerationDiagnostic(
+                        code=_PARAMETER_CONSTRAINT_CODE,
+                        message=(
+                            f"No deterministic value safely violates '{constraint}' of "
+                            f"the {entry.location} parameter '{entry.name}' while "
+                            "satisfying the other supported constraints."
+                        ),
+                        endpoint_path=endpoint.path,
+                        endpoint_method=endpoint.method,
+                        source_pointer=_child(resolved_pointer, constraint),
+                        reference_uri=None,
+                    )
+                )
+            else:
+                targets.append((constraint, candidate))
+
+        for keyword in ("enum", "const"):
+            if keyword not in raw:
+                continue
+            if not optional:
+                original = positive.parameters[matches[0]].value
+            else:
+                examples, unusable = _parameter_examples(entry, declaration)
+                try:
+                    original, _ = _select_value(
+                        raw,
+                        version,
+                        examples,
+                        resolved_pointer,
+                        direction="request",
+                        unusable=unusable,
+                    )
+                except _UnsupportedOperation:
+                    continue
+            if type(original) not in (str, int, float, bool):
+                continue
+            candidate_schema = raw
+            if kind == "string":
+                # An empty string is a wire-ambiguous enum/const violation. The
+                # constraint is added to a copy; the declared schema is not changed.
+                length = raw.get("minLength")
+                candidate_schema = {
+                    **raw,
+                    "minLength": length if isinstance(length, int) and length >= 1 else 1,
+                }
+            add_target(
+                keyword,
+                _enum_const_candidate(candidate_schema, original, keyword, version, resolved_pointer),
+            )
+
+        if kind in ("integer", "number"):
+            numeric_schema = raw if isinstance(raw["type"], str) else {**raw, "type": kind}
+            for constraint in _PARAMETER_NUMERIC_CONSTRAINTS:
+                # The rule of the body targets: an exclusive flag replaces its bound.
+                if (constraint == "minimum" and raw.get("exclusiveMinimum") is True) or (
+                    constraint == "maximum" and raw.get("exclusiveMaximum") is True
+                ):
+                    continue
+                if constraint not in raw or (
+                    constraint in ("exclusiveMinimum", "exclusiveMaximum")
+                    and raw[constraint] is False
+                ):
+                    continue
+                result = _numeric_boundary_candidate(numeric_schema, constraint, version)
+                add_target(constraint, None if result is None else result[0])
+
+        if kind == "string":
+            for constraint in ("minLength", "maxLength"):
+                if constraint not in raw:
+                    continue
+                candidate = _string_boundary_candidate(raw, constraint, version)
+                if candidate == "" and entry.location == "path":
+                    candidate = None  # an empty path segment names no resource
+                add_target(constraint, candidate)
+
+        if kind in ("integer", "number", "boolean"):
+            add_target("type", _parameter_wrong_type_candidate(raw, kind, version))
+
+        for constraint, candidate in targets:
+            keyword_pointer = _child(resolved_pointer, constraint)
+            changed = GeneratedParameterValue(
+                name=entry.name,
+                location=entry.location,
+                value=deepcopy(candidate),
+                provenance=tuple(
+                    dict.fromkeys(
+                        (
+                            pointer,
+                            *followed,
+                            schema_pointer,
+                            *schema_followed,
+                            resolved_pointer,
+                            keyword_pointer,
+                        )
+                    )
+                ),
+            )
+            values = [deepcopy(value) for value in positive.parameters]
+            if optional:
+                values.insert(insert_at, changed)
+            else:
+                values[matches[0]] = changed
+            variant = f"parameter-{constraint}:{entry.location}:{len(entry.name)}:{entry.name}"
+            cases.append(
+                _counted_case(
+                    case_id=build_case_id("negative", endpoint.path, endpoint.method, variant),
+                    category="negative",
+                    path=positive.path,
+                    method=positive.method,
+                    parameters=tuple(values),
+                    request_body=deepcopy(positive.request_body),
+                    security=deepcopy(positive.security),
+                    response_expectations=deepcopy(positive.response_expectations),
+                    provenance=(
+                        *positive.provenance,
+                        *dict.fromkeys(
+                            (
+                                pointer,
+                                *followed,
+                                schema_pointer,
+                                *schema_followed,
+                                resolved_pointer,
+                                keyword_pointer,
+                            )
+                        ),
+                        f"violated_constraint:{constraint}:parameter:{entry.location}:{entry.name}",
+                    ),
+                    expected_outcome="request_rejection_status_unspecified",
+                    violated_constraint=constraint,
+                )
+            )
+    return tuple(cases), tuple(diagnostics)
 
 
 def _request_body_is_required(endpoint: Endpoint, api: ApiModel) -> bool:

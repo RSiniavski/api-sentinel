@@ -501,7 +501,22 @@ def test_generates_one_positive_get_case_with_logical_values_for_all_parameter_l
 
     suite = generate_test_suite(make_result(endpoint))
 
-    assert len(suite.cases) == 4
+    # The baseline, three required-parameter omissions, and (Step 8.51) one wrong-type
+    # case for each of the integer, boolean and number parameters; the string
+    # parameters and the optional one get none.
+    assert [(case.category, case.violated_constraint) for case in suite.cases] == [
+        ("positive", None),
+        *[("negative", "required_parameter")] * 3,
+        *[("negative", "type")] * 3,
+    ]
+    assert [
+        next(
+            item.name
+            for item, base in zip(case.parameters, suite.cases[0].parameters)
+            if item.value != base.value
+        )
+        for case in suite.cases[4:]
+    ] == ["item_id", "X-Enabled", "session"]
     case = suite.cases[0]
     assert case.path == "/items/{item_id}"
     assert [(item.name, item.location, item.value) for item in case.parameters] == [
@@ -3284,7 +3299,8 @@ def test_referenced_required_parameter_gets_omission_case() -> None:
     suite = generate_test_suite(result)
 
     assert suite.diagnostics == ()
-    assert [case.category for case in suite.cases] == ["positive", "negative"]
+    # Step 8.51 adds a wrong-type case after the omission case for the integer parameter.
+    assert [case.category for case in suite.cases] == ["positive", "negative", "negative"]
     negative = suite.cases[1]
     assert negative.violated_constraint == "required_parameter"
     assert negative.parameters == ()
@@ -3295,6 +3311,21 @@ def test_referenced_required_parameter_gets_omission_case() -> None:
         "/paths/~1items/get/parameters/0",
         "#/components/parameters/Limit",
         "violated_constraint:required_parameter:query:limit",
+    )
+    wrong_type = suite.cases[2]
+    assert wrong_type.violated_constraint == "type"
+    assert [(item.name, item.value) for item in wrong_type.parameters] == [("limit", "wrong-type")]
+    assert wrong_type.provenance == (
+        "/paths/~1items/get",
+        "/paths/~1items/get/parameters/0",
+        "#/components/parameters/Limit",
+        "/components/parameters/Limit/schema",
+        "/components/parameters/Limit/schema/type",
+        "violated_constraint:type:parameter:query:limit",
+    )
+    assert wrong_type.parameters[0].provenance == wrong_type.provenance[1:-1]
+    assert wrong_type.case_id == build_case_id(
+        "negative", "/items", "get", "parameter-type:query:5:limit"
     )
 
 
@@ -3352,7 +3383,17 @@ def test_referenced_optional_and_path_parameters_get_no_omission_case() -> None:
     suite = generate_test_suite(result)
 
     assert suite.diagnostics == ()
-    assert [case.category for case in suite.cases] == ["positive"]
+    # No omission case. Step 8.51 adds one wrong-type case that adds the optional
+    # boolean parameter; the baseline itself still omits it.
+    assert [(case.category, case.violated_constraint) for case in suite.cases] == [
+        ("positive", None),
+        ("negative", "type"),
+    ]
+    assert [item.name for item in suite.cases[0].parameters] == ["item_id"]
+    assert [(item.name, item.value) for item in suite.cases[1].parameters] == [
+        ("item_id", "item-1"),
+        ("verbose", "wrong-type"),
+    ]
 
 
 def make_result_with_request_bodies(
@@ -8643,12 +8684,22 @@ def optional_suite(
     )
 
 
-def assert_endpoint_generated_without(suite: GeneratedTestSuite, name: str = "opt") -> None:
-    """The positive and the required-parameter negative case exist; `name` is never sent."""
-    assert [case.category for case in suite.cases] == ["positive", "negative"]
+def assert_endpoint_generated_without(
+    suite: GeneratedTestSuite, name: str = "opt", added: int = 0
+) -> None:
+    """The positive and the required-parameter negative case exist; `name` is never sent.
+
+    `added` is the exact number of parameter-constraint negative cases (Step 8.51)
+    that follow them. Only those may carry an optional parameter, each of them
+    adding exactly one parameter to the baseline.
+    """
+    assert [case.category for case in suite.cases] == ["positive", "negative"] + ["negative"] * added
     assert suite.cases[1].violated_constraint == "required_parameter"
-    for case in suite.cases:
+    for case in suite.cases[:2]:
         assert name not in {item.name for item in case.parameters}
+    for case in suite.cases[2:]:
+        assert case.violated_constraint != "required_parameter"
+        assert len(case.parameters) == len(suite.cases[0].parameters) + 1
     assert [(item.name, item.location, item.value) for item in suite.cases[0].parameters] == [
         ("id", "query", "sentinel")
     ]
@@ -8739,7 +8790,12 @@ def test_optional_parameter_examples_are_not_processed_when_it_is_omitted(
         required_id(), optional_parameter({"type": "string", "minLength": 2}, **extra)
     )
 
-    assert_endpoint_generated_without(suite)
+    # The baseline omits the parameter. Its minLength case (Step 8.51) needs no
+    # example, so the examples are still not processed.
+    assert_endpoint_generated_without(suite, added=1)
+    assert [(c.violated_constraint, [(i.name, i.value) for i in c.parameters]) for c in suite.cases[2:]] == [
+        ("minLength", [("id", "sentinel"), ("opt", "x")])
+    ]
     assert suite.diagnostics == ()
 
 
@@ -8749,7 +8805,12 @@ def test_optional_parameter_with_unsatisfiable_value_constraints_no_longer_skips
     )
 
     assert_endpoint_generated_without(suite)
-    assert suite.diagnostics == ()
+    # Step 8.51: neither bound can be violated while keeping the other, so each
+    # reports that no safe candidate exists; no case is generated.
+    assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
+        ("parameter_negative_no_safe_candidate", f"{OPTIONAL_PARAMETER_BASE}/1/schema/minLength"),
+        ("parameter_negative_no_safe_candidate", f"{OPTIONAL_PARAMETER_BASE}/1/schema/maxLength"),
+    ]
 
 
 def test_supported_optional_parameters_are_still_omitted_without_diagnostics() -> None:
@@ -8758,7 +8819,12 @@ def test_supported_optional_parameters_are_still_omitted_without_diagnostics() -
         optional_parameter({"type": "string", "format": "uuid"}, "header", name="trace"),
     )
 
-    assert_endpoint_generated_without(suite)
+    # `opt` (integer) gets one wrong-type case; `trace` (a string format) gets none.
+    assert_endpoint_generated_without(suite, added=1)
+    assert suite.cases[2].violated_constraint == "type"
+    assert [(item.name, item.value) for item in suite.cases[2].parameters] == [
+        ("id", "sentinel"), ("opt", "wrong-type"),
+    ]
     assert "trace" not in {item.name for case in suite.cases for item in case.parameters}
     assert suite.diagnostics == ()
 
@@ -8771,9 +8837,21 @@ def test_one_unsupported_optional_among_supported_ones_reports_only_that_paramet
         optional_parameter({"type": "boolean"}, name="fine"),
     )
 
-    assert_endpoint_generated_without(suite, "good")
-    for name in ("good", "bad", "fine"):
-        assert all(name not in {item.name for item in case.parameters} for case in suite.cases)
+    # `good` (integer) and `fine` (boolean) get one wrong-type case each, in
+    # declaration order; `bad` is unsupported and never appears.
+    assert_endpoint_generated_without(suite, "good", added=2)
+    assert [
+        (case.violated_constraint, [(item.name, item.value) for item in case.parameters])
+        for case in suite.cases[2:]
+    ] == [
+        ("type", [("id", "sentinel"), ("good", "wrong-type")]),
+        ("type", [("id", "sentinel"), ("fine", "wrong-type")]),
+    ]
+    assert all("bad" not in {item.name for item in case.parameters} for case in suite.cases)
+    assert all(
+        name not in {item.name for item in suite.cases[0].parameters}
+        for name in ("good", "bad", "fine")
+    )
     assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
         (OPTIONAL_CODE, f"{OPTIONAL_PARAMETER_BASE}/2/schema")
     ]
@@ -8836,10 +8914,15 @@ def test_required_only_endpoint_is_unchanged() -> None:
         Parameter(name="h", location="header", required=True, schema=Schema(raw={"type": "integer"}), source_scope="operation"),
     )
 
+    # The omission cases are unchanged; Step 8.51 appends a wrong-type case for `h`.
     assert [(case.category, case.violated_constraint) for case in suite.cases] == [
         ("positive", None), ("negative", "required_parameter"), ("negative", "required_parameter"),
+        ("negative", "type"),
     ]
     assert [(item.name, item.value) for item in suite.cases[0].parameters] == [("id", "sentinel"), ("h", 0)]
+    assert [(item.name, item.value) for item in suite.cases[3].parameters] == [
+        ("id", "sentinel"), ("h", "wrong-type"),
+    ]
     assert suite.diagnostics == ()
 
 
@@ -9407,7 +9490,11 @@ def test_unusable_examples_do_not_affect_other_parameters_or_the_diagnostic_budg
 
     assert [(p.name, p.value) for p in suite.cases[0].parameters] == [("a", "sentinel"), ("b", 9)]
     assert suite.diagnostics == ()
-    assert [case.category for case in suite.cases] == ["positive", "negative", "negative"]
+    # Two omission cases, and (Step 8.51) a wrong-type case for the integer header.
+    assert [(case.category, case.violated_constraint) for case in suite.cases] == [
+        ("positive", None), ("negative", "required_parameter"), ("negative", "required_parameter"),
+        ("negative", "type"),
+    ]
 
 
 # --- Step 8.16: optional arrays absent from the positive body (parent present) ---
@@ -22407,7 +22494,14 @@ def test_ipv4_works_for_primitive_parameters() -> None:
         "x-forwarded": "192.0.2.1",
         "peer": "255.255.255.255",
     }
-    assert suite.diagnostics == ()
+    # Step 8.51: no deterministic string violates the const and still is an ipv4 address,
+    # so the path parameter reports that no safe candidate exists. No case is generated.
+    assert [(item.code, item.source_pointer) for item in suite.diagnostics] == [
+        ("parameter_negative_no_safe_candidate", "/paths/~1hosts/get/parameters/2/schema/const")
+    ]
+    assert [case.violated_constraint for case in suite.cases] == [
+        None, "required_parameter", "required_parameter",
+    ]
 
 
 def test_ipv4_array_items_use_the_same_candidates() -> None:
