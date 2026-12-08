@@ -7,7 +7,7 @@ from typing import Any
 import yaml
 from yaml.events import AliasEvent
 
-from app.services.openapi.exceptions import OpenAPIParseError
+from app.services.openapi.exceptions import OpenAPIParseError, OpenAPIValidationError
 from app.services.openapi.validator import validate_openapi_document
 
 MAX_DOCUMENT_SIZE = 5 * 1024 * 1024
@@ -49,5 +49,27 @@ def parse_openapi_document(content: str, filename: str) -> dict[str, Any]:
         )
     except (json.JSONDecodeError, yaml.YAMLError, UnicodeError) as exc:
         raise OpenAPIParseError(f"Invalid {('JSON' if extension == '.json' else 'YAML')} syntax.") from exc
+    except RecursionError as exc:
+        # The decoders are recursive; a document nested beyond the interpreter's
+        # recursion limit cannot be loaded.
+        raise OpenAPIParseError("The document is nested too deeply to be loaded.") from exc
+    except ValueError as exc:
+        # Raised by the decoders for a value that cannot be built, such as an integer
+        # literal over the interpreter's digit limit or a YAML timestamp that is not a
+        # real date. The syntax errors above are ValueError subclasses and are matched first.
+        raise OpenAPIParseError(
+            "The document contains a value that cannot be loaded, "
+            "such as an oversized number or an invalid date."
+        ) from exc
 
-    return validate_openapi_document(document)
+    try:
+        return validate_openapi_document(document)
+    except OpenAPIValidationError as exc:
+        # The validator reports every failure as a validation error. A document that
+        # decodes but is nested beyond what the specification validator can traverse is
+        # the same "too deeply nested" condition as one the decoders cannot load, and
+        # whether it fails here or in the decoder depends on the interpreter's limits.
+        # Classify it consistently; the validator itself is unchanged.
+        if isinstance(exc.__cause__, RecursionError):
+            raise OpenAPIParseError("The document is nested too deeply to be validated.") from exc.__cause__
+        raise

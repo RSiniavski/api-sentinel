@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import unquote
 from typing import Any
 
@@ -289,7 +290,20 @@ def _parameter_identity(
     components: Components,
     context: str,
 ) -> tuple[str, str]:
-    """Inspect a component parameter's identity without expanding its reference edge."""
+    """Identity of a parameter: location plus name, folded for header names.
+
+    HTTP header field names are case-insensitive; other names are case sensitive.
+    """
+    name, location = _declared_parameter(entry, components, context)
+    return (name.lower() if location == "header" else name), location
+
+
+def _declared_parameter(
+    entry: ParameterEntry,
+    components: Components,
+    context: str,
+) -> tuple[str, str]:
+    """Inspect a component parameter's declared name and location without expanding its reference edge."""
     visited: set[str] = set()
     current: ParameterEntry = entry
     while isinstance(current, ParameterReference):
@@ -325,6 +339,45 @@ def _parameter_identity(
     return current.name, current.location
 
 
+_TEMPLATE_EXPRESSION = re.compile(r"\{([^{}]+)\}")
+
+
+def _template_expressions(path: str) -> set[str] | None:
+    """Names of the path template expressions, or None for malformed braces."""
+    names = {match.group(1) for match in _TEMPLATE_EXPRESSION.finditer(path)}
+    remainder = _TEMPLATE_EXPRESSION.sub("", path)
+    return None if "{" in remainder or "}" in remainder else names
+
+
+def _check_path_parameters(
+    parameters: tuple[ParameterEntry, ...],
+    components: Components,
+    path: str,
+    method: str,
+) -> None:
+    """Reject effective path parameters that the path template does not use.
+
+    A malformed template is left to the generator, which reports it. A template
+    expression without a parameter is also left to the generator.
+    """
+    expressions = _template_expressions(path)
+    if expressions is None:
+        return
+    context = f"operation {method.upper()} {path}"
+    unused = [
+        name
+        for name, location in (
+            _parameter_identity(entry, components, context) for entry in parameters
+        )
+        if location == "path" and name not in expressions
+    ]
+    if unused:
+        listed = ", ".join(f"'{name}'" for name in unused)
+        raise OpenAPINormalizationError(
+            f"Path parameters not used by the path template at {context}: {listed}."
+        )
+
+
 def _parameter_list(
     value: Any,
     context: str,
@@ -344,6 +397,19 @@ def _parameter_reference_uri(entry: ParameterEntry) -> str | None:
     return None
 
 
+def _duplicate_parameter_error(
+    scope: str,
+    first: tuple[str, str],
+    second: tuple[str, str],
+    context: str,
+) -> OpenAPINormalizationError:
+    if first != second:
+        return OpenAPINormalizationError(
+            f"Duplicate header parameters {first[0]!r} and {second[0]!r} at {context}."
+        )
+    return OpenAPINormalizationError(f"Duplicate {scope} parameter {first!r} at {context}.")
+
+
 def _merge_parameters(
     path_parameters: tuple[ParameterEntry, ...],
     operation_parameters: tuple[ParameterEntry, ...],
@@ -354,23 +420,27 @@ def _merge_parameters(
     context = f"operation {method.upper()} {path}"
     effective = list(path_parameters)
     index_by_identity: dict[tuple[str, str], int] = {}
+    declared_by_identity: dict[tuple[str, str], tuple[str, str]] = {}
     for index, entry in enumerate(path_parameters):
+        declared = _declared_parameter(entry, components, context)
         identity = _parameter_identity(entry, components, context)
         if identity in index_by_identity:
-            raise OpenAPINormalizationError(
-                f"Duplicate Path Item parameter {identity!r} at {context}."
+            raise _duplicate_parameter_error(
+                "Path Item", declared_by_identity[identity], declared, context
             )
         index_by_identity[identity] = index
+        declared_by_identity[identity] = declared
 
     diagnostics: list[ParameterOverrideDiagnostic] = []
-    operation_identities: set[tuple[str, str]] = set()
+    operation_declared: dict[tuple[str, str], tuple[str, str]] = {}
     for entry in operation_parameters:
+        declared = _declared_parameter(entry, components, context)
         identity = _parameter_identity(entry, components, context)
-        if identity in operation_identities:
-            raise OpenAPINormalizationError(
-                f"Duplicate Operation parameter {identity!r} at {context}."
+        if identity in operation_declared:
+            raise _duplicate_parameter_error(
+                "Operation", operation_declared[identity], declared, context
             )
-        operation_identities.add(identity)
+        operation_declared[identity] = declared
         existing_index = index_by_identity.get(identity)
         if existing_index is None:
             index_by_identity[identity] = len(effective)
@@ -382,7 +452,7 @@ def _merge_parameters(
         diagnostics.append(
             ParameterOverrideDiagnostic(
                 path=path,
-                parameter_name=identity[0],
+                parameter_name=declared_by_identity[identity][0],
                 parameter_location=identity[1],  # type: ignore[arg-type]
                 original_source_scope="path",
                 overriding_source_scope="operation",
@@ -425,6 +495,7 @@ def _operation(
     parameters, diagnostics = _merge_parameters(
         path_parameters, operation_parameters, components, path, method
     )
+    _check_path_parameters(parameters, components, path, method)
 
     request_body = (
         _request_body(source["requestBody"], f"{context}.requestBody")
@@ -568,6 +639,12 @@ def normalize_openapi_document(document: dict[str, Any]) -> NormalizationResult:
         return NormalizationResult(api=api, diagnostics=diagnostics)
     except OpenAPINormalizationError:
         raise
+    except RecursionError as exc:
+        # Models detach the schemas they keep with a recursive copy, so a schema nested
+        # beyond the interpreter's recursion limit cannot be represented.
+        raise OpenAPINormalizationError(
+            "Validated OpenAPI data is nested too deeply to be represented by the API Model."
+        ) from exc
     except ValidationError as exc:
         raise OpenAPINormalizationError(
             "Validated OpenAPI data could not be represented by the API Model."

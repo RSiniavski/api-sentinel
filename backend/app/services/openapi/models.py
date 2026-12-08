@@ -5,7 +5,14 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any, Literal, TypeAlias
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    ValidatorFunctionWrapHandler,
+    field_validator,
+    model_validator,
+)
 from typing_extensions import TypeAliasType
 
 from app.services.openapi.uri_references import _is_valid_local_reference
@@ -31,6 +38,37 @@ def _is_serialized_local_reference(value: Any) -> bool:
         and frozenset(value)
         in {_LEGACY_LOCAL_REFERENCE_FIELDS, frozenset(_LOCAL_REFERENCE_FIELDS)}
     )
+
+
+_JSON_SCALAR_TYPES = (type(None), bool, int, float, str)
+
+
+def _is_plain_json(value: Any) -> bool:
+    """Check, without recursion, that `value` is built only from exact JSON types.
+
+    Accepts None, bool, int, float, str, list, and dict with str keys, nested to any
+    depth. Anything else, and any container reachable twice (a shared or cyclic
+    structure), is reported as not plain so that the caller can validate it in full.
+    """
+    seen: set[int] = set()
+    pending = [value]
+    while pending:
+        current = pending.pop()
+        kind = type(current)
+        if kind in _JSON_SCALAR_TYPES:
+            continue
+        if kind is not list and kind is not dict:
+            return False
+        if id(current) in seen:
+            return False
+        seen.add(id(current))
+        if kind is list:
+            pending.extend(current)
+        else:
+            if any(type(key) is not str for key in current):
+                return False
+            pending.extend(current.values())
+    return True
 
 
 class Model(BaseModel):
@@ -68,11 +106,26 @@ class Schema(Model):
 
     raw: SchemaSource
 
-    @field_validator("raw", mode="before")
+    @field_validator("raw", mode="wrap")
     @classmethod
-    def detach_source_value(cls, value: SchemaSource) -> SchemaSource:
-        """Deep-copy input containers to prevent aliasing with the source."""
-        return deepcopy(value)
+    def detach_source_value(
+        cls, value: SchemaSource, handler: ValidatorFunctionWrapHandler
+    ) -> SchemaSource:
+        """Deep-copy input containers to prevent aliasing with the source.
+
+        Pydantic validates the recursive JSON type with a recursion guard of its own
+        (error type `recursion_loop`), which rejects a schema after a number of levels
+        that depends on the Pydantic version, although the same data is valid. A schema
+        made only of exact JSON types is therefore checked without recursion and kept
+        as the copy; the type check is the one the strict model would apply. Any other
+        value, such as a non-str key, an unsupported type or a shared container, goes
+        through the full Pydantic validation and is accepted or rejected exactly as
+        before.
+        """
+        detached = deepcopy(value)
+        if isinstance(detached, bool) or _is_plain_json(detached) and isinstance(detached, dict):
+            return detached
+        return handler(detached)
 
     def copy_raw(self) -> SchemaSource:
         """Return a mutable deep copy of the preserved schema value."""
