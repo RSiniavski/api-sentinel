@@ -274,7 +274,8 @@ def test_an_optional_parameter_does_not_change_the_baseline_or_the_omission_case
     )
 
     assert with_optional.cases[:2] == plain.cases[:2]
-    assert [c.violated_constraint for c in with_optional.cases[2:]] == ["minimum", "type"]
+    # The negative cases, then the inclusion case of Step 8.53.
+    assert [c.violated_constraint for c in with_optional.cases[2:]] == ["minimum", "type", None]
 
 
 def test_an_optional_enum_case_uses_the_value_the_baseline_would_have_selected() -> None:

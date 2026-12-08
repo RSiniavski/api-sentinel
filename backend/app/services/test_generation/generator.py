@@ -485,6 +485,12 @@ def _negative_steps(
             "parameter_valid_edge",
             lambda: _parameter_valid_edge_cases(endpoint, positive, api),
         ),
+        # The last positive step: one case per optional parameter, so that every
+        # earlier case keeps its position and its priority under the case limits.
+        (
+            "optional_parameter_inclusion",
+            lambda: _optional_parameter_positive_cases(endpoint, positive, api),
+        ),
     )
 
 
@@ -3878,6 +3884,127 @@ def _parameter_valid_edge_cases(
     return tuple(cases), tuple(diagnostics)
 
 
+def _optional_parameter_positive_cases(
+    endpoint: Endpoint, positive: GeneratedTestCase, api: ApiModel
+) -> tuple[tuple[GeneratedTestCase, ...], tuple[GenerationDiagnostic, ...]]:
+    """One positive case per supported optional query, header or cookie parameter.
+
+    The baseline omits optional parameters. Each case here is a copy of the
+    baseline with exactly one optional parameter added, at its declaration
+    position, with the value the baseline logic would choose for a required
+    parameter (the same example, enum, const, default and fallback selection).
+    Optional parameters whose schema the baseline already reported as unsupported,
+    reserved headers and parameters whose value is null are skipped without a
+    diagnostic of their own. A supported schema for which no value can be built
+    is reported with the code of the failure, never dropped silently.
+    """
+    version = api.openapi_version
+    root = _endpoint_pointer(endpoint)
+    cases: list[GeneratedTestCase] = []
+    diagnostics: list[GenerationDiagnostic] = []
+    baseline_before = 0  # declared parameters, so far, that the baseline holds
+    included: set[tuple[str, str]] = set()
+
+    for index, endpoint_entry in enumerate(endpoint.parameters):
+        pointer = _child(root, "parameters", str(index))
+        if not isinstance(endpoint_entry, (Parameter, ParameterReference)):
+            continue
+        try:
+            entry, declaration, followed = _resolve_parameter(endpoint_entry, api, pointer)
+        except _UnsupportedOperation:
+            continue
+        held = any(
+            value.name == entry.name and value.location == entry.location
+            for value in positive.parameters
+        )
+        insert_at = baseline_before
+        if held:
+            baseline_before += 1
+        if entry.location == "header" and entry.name.lower() in _RESERVED_HEADER_NAMES:
+            continue
+        if entry.required or entry.location == "path" or held:
+            continue
+        identity = (entry.location, entry.name)
+        if identity in included:
+            continue
+        # An unsupported schema is already reported by the baseline. The check also
+        # follows the schema reference chain; its result is reused below, so the
+        # chain is followed and charged once.
+        resolution, _ = _optional_parameter_resolution(entry, declaration, api)
+        if resolution is None:
+            continue
+        raw, resolved_pointer, schema_followed = resolution
+
+        schema_pointer = _child(declaration, "schema")
+        try:
+            examples, unusable = _parameter_examples(entry, declaration)
+            value, candidate_pointer = _select_value(
+                raw,
+                version,
+                examples,
+                resolved_pointer,
+                direction="request",
+                unusable=unusable,
+            )
+        except _UnsupportedOperation as issue:
+            diagnostics.append(
+                GenerationDiagnostic(
+                    code=issue.code,
+                    message=(
+                        f"No positive case includes the optional {entry.location} "
+                        f"parameter '{entry.name}': {issue}"
+                    ),
+                    endpoint_path=endpoint.path,
+                    endpoint_method=endpoint.method,
+                    source_pointer=issue.pointer,
+                    reference_uri=issue.reference_uri,
+                )
+            )
+            continue
+        if value is None:
+            continue  # a null value has no unambiguous wire form (TD-001)
+
+        included.add(identity)
+        added = GeneratedParameterValue(
+            name=entry.name,
+            location=entry.location,
+            value=deepcopy(value),
+            provenance=tuple(
+                dict.fromkeys(
+                    (
+                        pointer,
+                        *followed,
+                        schema_pointer,
+                        *schema_followed,
+                        resolved_pointer,
+                        candidate_pointer,
+                    )
+                )
+            ),
+        )
+        values = [deepcopy(item) for item in positive.parameters]
+        values.insert(insert_at, added)
+        variant = f"optional-parameter:{entry.location}:{len(entry.name)}:{entry.name}"
+        cases.append(
+            _counted_case(
+                case_id=build_case_id("positive", endpoint.path, endpoint.method, variant),
+                category="positive",
+                path=positive.path,
+                method=positive.method,
+                parameters=tuple(values),
+                request_body=deepcopy(positive.request_body),
+                security=deepcopy(positive.security),
+                response_expectations=deepcopy(positive.response_expectations),
+                provenance=(
+                    *positive.provenance,
+                    *added.provenance,
+                    f"optional_parameter_included:{entry.location}:{entry.name}",
+                ),
+            )
+        )
+    return tuple(cases), tuple(diagnostics)
+
+
 def _active_numeric_bound(
     schema: dict[str, Any], constraint: str, version: str
 ) -> Decimal | None:
@@ -4188,6 +4315,19 @@ def _optional_parameter_issue(
     Only the schema form and keywords are inspected. No value or example is
     generated, because the parameter is omitted from every generated request.
     """
+    return _optional_parameter_resolution(entry, declaration, api)[1]
+
+
+def _optional_parameter_resolution(
+    entry: Parameter, declaration: str, api: ApiModel
+) -> tuple[tuple[Any, str, tuple[str, ...]] | None, _UnsupportedOperation | None]:
+    """Check an optional parameter's schema and keep the reference resolution.
+
+    Returns `(resolution, None)` for a supported schema, where `resolution` is what
+    `_follow_schema_reference` returned: the schema, its pointer and the reference
+    URIs followed. Otherwise returns `(None, issue)`. The reference chain is
+    followed, and charged to the expansion budget, exactly once.
+    """
     try:
         if entry.schema is None or entry.content is not None:
             raise _UnsupportedOperation(
@@ -4195,7 +4335,7 @@ def _optional_parameter_issue(
                 "A direct primitive parameter schema is required.",
                 declaration,
             )
-        raw, resolved_pointer, _ = _follow_schema_reference(
+        raw, resolved_pointer, followed = _follow_schema_reference(
             entry.schema.raw, _child(declaration, "schema")
         )
         if not _is_primitive_schema(raw, api.openapi_version, resolved_pointer):
@@ -4207,8 +4347,8 @@ def _optional_parameter_issue(
             )
         _check_schema(raw, api.openapi_version, resolved_pointer, "request", 0)
     except _UnsupportedOperation as issue:
-        return issue
-    return None
+        return None, issue
+    return (raw, resolved_pointer, followed), None
 
 
 def _optional_parameter_diagnostic(
