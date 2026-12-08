@@ -1,6 +1,6 @@
 # API Sentinel — API Model Contract
 
-**Status:** Approved API Model contract. The OpenAPI Parser, API Model, and API Model Normalizer are implemented. Phase 3 — OpenAPI Processing is complete; Phase 4 — Deterministic Test Generation Engine is in progress.
+**Status:** Approved API Model contract. The OpenAPI Parser, API Model, and API Model Normalizer are implemented. Phase 3 — OpenAPI Processing and Phase 4 — Deterministic Test Generation Engine are complete; Phase 5 — Test Execution Engine is the next planned phase.
 
 ## 1. Model overview
 
@@ -19,7 +19,7 @@ The API Model is intentionally not a byte-for-byte copy of the source document. 
 - The shared `uri_references.py` helper validates local `$ref` URI syntax and also provides the URI-reference and absolute-URI checks used by the Generator. The Parser's OpenAPI validator uses that helper and performs OpenAPI specification validation with `openapi-spec-validator`, which may resolve local references internally. The API Model validates `LocalReference.uri` with the shared helper and retains references as reference edges without expanding or inlining them.
 - The Parser returns the validated dictionary. The implemented Normalizer extracts API metadata, component registries, endpoints, effective parameters and override diagnostics into `NormalizationResult`; it retains local reference edges and does not fetch or expand them. Path Item `$ref` under `paths` is rejected with a normalization error.
 - The API Model is implemented in `models.py` using Pydantic v2. Its model configuration is strict, forbids extra fields, and is frozen as a shallow mutation guard. Schema preservation and reference behavior follow this contract.
-- The current pipeline is Parser → validated dictionary → Normalizer → `NormalizationResult`/`ApiModel` → `generate_test_suite()` of the Deterministic Test Generation Engine (partially implemented). Phase 3 — OpenAPI Processing is complete; Phase 4 is in progress.
+- The current pipeline is Parser → validated dictionary → Normalizer → `NormalizationResult`/`ApiModel` → `generate_test_suite()` of the Deterministic Test Generation Engine (Phase 4, completed). Phase 3 — OpenAPI Processing and Phase 4 are complete; Phase 5 is the next planned phase.
 
 - `requirements.txt` directly pins `pydantic==2.14.2`; `pydantic-settings==2.16.2` remains pinned separately.
 - `openapi-spec-validator==0.9.0` provides OpenAPI specification validation, not model extraction. `PyYAML==6.0.3` provides YAML parsing. FastAPI and HTTPX are not needed by the API Model itself.
@@ -834,6 +834,6 @@ The API Model implementation is in place. The following items remain relevant fo
 
 `normalize_openapi_document(document: dict[str, Any]) -> NormalizationResult` is implemented in `backend/app/services/openapi/normalizer.py`. It normalizes API metadata, root servers, security requirements, component registries, endpoints, request bodies, media types, responses and path/operation server declarations; merges path-level and operation-level parameters by `(name, location)` while keeping reference edges; returns separate `ParameterOverrideDiagnostic` values; and rejects a Path Item `$ref` under `paths` with `OpenAPINormalizationError` (`unsupported_path_item_reference`). It is covered by `tests/test_openapi_normalizer.py`. Known limitation: `Parameter.example` and `MediaType.example` are always populated with `source.get("example")`, so absent and explicit-null examples are not distinguishable (see §5).
 
-### Deterministic Test Generator (Phase 4, partially implemented)
+### Deterministic Test Generator (Phase 4, completed)
 
 `generate_test_suite()` in `backend/app/services/test_generation/` consumes `NormalizationResult.api` and returns declarative test cases and generation diagnostics; it does not execute requests. It is covered by `tests/test_test_generation.py`. The authoritative description of what is implemented and what is planned is `AGENTS.md` §12, `docs/ROADMAP.md` and `docs/TEST_GENERATION_ENGINE_PROPOSAL.md` (the original proposal, annotated with implementation status).

@@ -82,7 +82,9 @@ Users can upload an OpenAPI document and explore its API structure.
 
 ## 5. Phase 4 — Test Generation Engine
 
-**Status:** In progress
+**Status:** Completed
+
+Phase 4 was closed with the approval of the Product Owner after Step 8.53, once the documentation was synchronized and the full regression suite passed. Closing it does not change the status of the items listed below as still planned or as known limitations, or of any `Deferred` or `Accepted limitation` item in `TECHNICAL_DEBT.md`. Contract validation of responses remains a Phase 5 responsibility.
 
 Objectives:
 
@@ -146,6 +148,8 @@ Still planned:
 - Request media types other than `application/json`, `application/json; charset=utf-8` and concrete `+json` types (including XML, form and multipart), and cases per media type.
 
 ## 6. Phase 5 — Test Execution Engine
+
+**Status:** Planned. This is the next phase; it has not started.
 
 Objectives:
 
