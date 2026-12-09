@@ -885,3 +885,116 @@ def test_every_parameter_of_every_generated_case_has_a_resolver_entry() -> None:
         if isinstance(resolution.find(item.location, item.name), UnsupportedParameter)
     }
     assert refused == {("query", "sort"), ("cookie", "mode")}
+
+
+# Endpoint identity -------------------------------------------------------------------------
+
+
+def _endpoint(path: str, method: str, entries: list[Any] | None = None) -> tuple[ApiModel, Endpoint]:
+    api, endpoint = model(entries or [])
+    endpoint = Endpoint(
+        path=path, method=method, parameters=tuple(entries or []), responses={"200": Response(description="ok")}
+    )
+    return api.model_copy(update={"endpoints": (endpoint,)}), endpoint
+
+
+@pytest.mark.parametrize(
+    "path",
+    ["/", "/items", "/items/{id}", "/a/{x}/b/{y}.json", "/items/", "/Ünï/{id}", "/a%20b", "/Items/{ID}"],
+)
+def test_the_resolver_copies_the_exact_endpoint_path(path: str) -> None:
+    api, endpoint = _endpoint(path, "get")
+
+    result = resolve_parameter_serialization(api, endpoint)
+
+    assert result.path == path
+    assert result.path == endpoint.path
+
+
+@pytest.mark.parametrize("method", ["get", "put", "post", "delete", "options", "head", "patch", "trace"])
+def test_the_resolver_copies_the_exact_endpoint_method(method: str) -> None:
+    api, endpoint = _endpoint("/items", method)
+
+    result = resolve_parameter_serialization(api, endpoint)
+
+    assert result.method == method == endpoint.method
+    assert result.method != method.upper()  # never re-cased
+
+
+def test_the_identity_is_copied_even_when_the_endpoint_has_no_parameters_or_unsupported_ones() -> None:
+    api, endpoint = _endpoint("/x/{id}", "patch", [param("id", "path"), optional("f", "query", style="deepObject")])
+
+    result = resolve_parameter_serialization(api, endpoint)
+
+    assert (result.path, result.method) == ("/x/{id}", "patch")
+    assert [item.name for item in result.parameters] == ["id"]
+    assert [item.name for item in result.unsupported] == ["f"]
+    empty_api, empty_endpoint = _endpoint("/y", "get")
+    assert resolve_parameter_serialization(empty_api, empty_endpoint).parameters == ()
+
+
+def test_the_identity_fields_are_required_and_have_no_defaults() -> None:
+    assert EndpointParameterSerialization.model_fields["path"].is_required()
+    assert EndpointParameterSerialization.model_fields["method"].is_required()
+    with pytest.raises(ValidationError):
+        EndpointParameterSerialization()  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        EndpointParameterSerialization(path="/items")  # type: ignore[call-arg]
+    with pytest.raises(ValidationError):
+        EndpointParameterSerialization(method="get")  # type: ignore[call-arg]
+    assert EndpointParameterSerialization(path="/items", method="get").parameters == ()
+
+
+def test_the_identity_fields_are_strict_and_frozen() -> None:
+    result = solve([param()])
+
+    for bad in (dict(path=1, method="get"), dict(path="/a", method=None), dict(path=b"/a", method="get")):
+        with pytest.raises(ValidationError):
+            EndpointParameterSerialization(**bad)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError):
+        result.path = "/other"  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        result.method = "post"  # type: ignore[misc]
+    with pytest.raises(ValidationError):
+        EndpointParameterSerialization(path="/a", method="get", extra=1)  # type: ignore[call-arg]
+
+
+def test_identity_does_not_change_the_order_or_split_of_the_entries() -> None:
+    api, endpoint = _endpoint(
+        "/items/{id}",
+        "get",
+        [param("b"), optional("deep", style="deepObject"), param("a", "header", style="simple"), optional("c")],
+    )
+
+    result = resolve_parameter_serialization(api, endpoint)
+
+    assert [item.name for item in result.parameters] == ["b", "a", "c"]
+    assert [item.name for item in result.unsupported] == ["deep"]
+    assert isinstance(result.find("query", "deep"), UnsupportedParameter)
+    assert result.find("header", "A") is result.parameters[1]
+
+
+def test_the_identity_matches_the_generated_cases_of_the_endpoint() -> None:
+    document = {
+        "openapi": "3.1.0",
+        "info": {"title": "T", "version": "1"},
+        "paths": {
+            "/items/{id}": {
+                "post": {
+                    "parameters": [{"name": "id", "in": "path", "required": True, "schema": {"type": "integer"}}],
+                    "responses": {"200": {"description": "ok"}},
+                },
+            },
+            "/items": {"get": {"responses": {"200": {"description": "ok"}}}},
+        },
+    }
+    result = normalize_openapi_document(document)
+    suite = generate_test_suite(result)
+    assert suite.diagnostics == ()
+
+    for endpoint in result.api.endpoints:
+        identity = resolve_parameter_serialization(result.api, endpoint)
+        cases = [case for case in suite.cases if (case.path, case.method) == (identity.path, identity.method)]
+        assert cases
+        assert {(case.path, case.method) for case in cases} == {(endpoint.path, endpoint.method)}
+    assert {(case.path, case.method) for case in suite.cases} == {("/items/{id}", "post"), ("/items", "get")}

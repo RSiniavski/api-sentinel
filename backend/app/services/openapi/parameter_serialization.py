@@ -124,8 +124,17 @@ class UnsupportedParameter(Model):
 
 
 class EndpointParameterSerialization(Model):
-    """The effective parameters of one endpoint, in declaration order, split by support."""
+    """The effective parameters of one endpoint, in declaration order, split by support.
 
+    `path` and `method` are the identity of the endpoint the metadata was resolved for,
+    copied unchanged from the Endpoint: `path` is the path template and `method` the
+    normalized (lowercase) method. A consumer that also holds a GeneratedTestCase must
+    compare them with the case's `path` and `method` before using the metadata. They
+    identify the endpoint only, not the API document it came from. Both are required.
+    """
+
+    path: str
+    method: str
     parameters: tuple[ResolvedParameter, ...] = ()
     unsupported: tuple[UnsupportedParameter, ...] = ()
 
@@ -147,7 +156,8 @@ def resolve_parameter_serialization(api: ApiModel, endpoint: Endpoint) -> Endpoi
     """Resolve the serialization metadata of every effective parameter of `endpoint`.
 
     Both tuples of the result follow the order of `endpoint.parameters`. Nothing is
-    mutated. A reference that cannot be followed, or an identity declared twice, raises
+    mutated. The result carries the endpoint's `path` and `method` unchanged. A
+    reference that cannot be followed, or an identity declared twice, raises
     ParameterResolutionError, because the effective list is then not well defined. A
     required parameter that cannot be described raises it too; an optional one is listed
     in `unsupported`. An explicit value is never replaced by a default.
@@ -174,7 +184,12 @@ def resolve_parameter_serialization(api: ApiModel, endpoint: Endpoint) -> Endpoi
             unsupported.append(
                 UnsupportedParameter(name=parameter.name, location=parameter.location, code=issue[0], message=issue[1])
             )
-    return EndpointParameterSerialization(parameters=tuple(supported), unsupported=tuple(unsupported))
+    return EndpointParameterSerialization(
+        path=endpoint.path,
+        method=endpoint.method,
+        parameters=tuple(supported),
+        unsupported=tuple(unsupported),
+    )
 
 
 def _declaration(entry: Parameter | ParameterReference, api: ApiModel, context: str) -> Parameter:
