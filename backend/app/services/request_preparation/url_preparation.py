@@ -1,7 +1,7 @@
 """Internal URL preparation: base URL, path template and query string of one case.
 
 Only path and query parameters are handled here. Header and cookie parameters of the
-case are neither read nor prepared; a later step must handle them. Nothing here
+case are neither read nor prepared here; see header_cookie_preparation. Nothing here
 validates a value against its schema: a generated negative case is sent as generated.
 The case, the serialization and the base URL are never modified.
 """
@@ -28,7 +28,14 @@ from app.services.test_generation.models import GeneratedParameterValue, Generat
 _METHODS = frozenset({"get", "put", "post", "delete", "options", "head", "patch", "trace"})
 _PLACEHOLDER = re.compile(r"\{([^{}/]+)\}")
 _BAD_TEMPLATE_CHARACTER = re.compile(r"[\x00-\x20\x7f-\U0010ffff?#\\]|%(?![0-9A-Fa-f]{2})")
-_PATH_STYLES = frozenset({"simple", "label", "matrix"})
+# The resolved styles each location can be prepared with. Header and cookie styles are used
+# by header_cookie_preparation, which shares `_metadata`.
+_LOCATION_STYLES = {
+    "path": frozenset({"simple", "label", "matrix"}),
+    "query": frozenset({"form"}),
+    "header": frozenset({"simple"}),
+    "cookie": frozenset({"form"}),
+}
 # A placeholder name may hold any character except these: braces and "/" end or split the
 # placeholder, "?", "#" and "\\" have a meaning in a URL, and no whitespace, control, format,
 # surrogate, private-use or unassigned character is allowed (Unicode categories Z* and C*).
@@ -239,7 +246,7 @@ def _metadata(item: GeneratedParameterValue, serialization: EndpointParameterSer
             case,
             item,
         )
-    if entry.style not in (_PATH_STYLES if item.location == "path" else {"form"}):
+    if entry.style not in _LOCATION_STYLES[item.location]:
         raise _error(
             "parameter_serialization_unsupported",
             f"Style {entry.style!r} cannot be used for a {item.location} parameter.",
