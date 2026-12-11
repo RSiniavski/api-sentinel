@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from app.services.openapi.models import Model, ParameterLocation
+from app.services.test_generation.models import GeneratedTestCase
 
 
 class PreparedRequest(Model):
@@ -20,6 +21,22 @@ class PreparedRequest(Model):
     headers: tuple[tuple[str, str], ...]
     cookies: tuple[tuple[str, str], ...]
     body: bytes | None
+
+
+class PreparedCase(Model):
+    """A fully prepared request together with the generated test case it came from.
+
+    `request` is the complete HTTP data. `case` is the original GeneratedTestCase instance,
+    retained as it is (not copied) so that a later stage can read its identity, category,
+    response expectations, expected outcome, violated constraint, affected property and
+    provenance. Consumers must treat `case` as read-only: the model is frozen, but nested
+    dictionaries inside it are not, and it cannot be hashed. `case.case_id` is not unique
+    across suites or runs. Wire data is read from `request` only, never from the logical
+    `case.parameters` or `case.request_body`.
+    """
+
+    request: PreparedRequest
+    case: GeneratedTestCase
 
 
 class RequestPreparationError(Exception):

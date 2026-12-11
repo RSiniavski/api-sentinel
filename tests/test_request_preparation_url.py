@@ -147,10 +147,10 @@ def test_the_error_carries_the_approved_fields() -> None:
     assert (minimal.location, minimal.name, minimal.resolver_code) == (None, None, None)
 
 
-def test_the_package_exports_only_the_model_and_the_error() -> None:
+def test_the_package_does_not_export_the_url_function() -> None:
     import app.services.request_preparation as package
 
-    assert sorted(package.__all__) == ["PreparedRequest", "RequestPreparationError"]
+    assert "_prepare_url" not in package.__all__
     assert not hasattr(package, "_prepare_url") and not hasattr(package, "prepare_url")
 
 

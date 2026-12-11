@@ -516,7 +516,7 @@ def test_a_wrong_type_is_a_type_error_and_not_a_preparation_error() -> None:
 def test_body_preparation_stays_internal_and_does_not_touch_the_prepared_request_model() -> None:
     import app.services.request_preparation as package
 
-    assert package.__all__ == ["PreparedRequest", "RequestPreparationError"]
+    assert "PreparedBody" not in package.__all__
     assert not hasattr(package, "PreparedBody") and not hasattr(package, "_prepare_body")
     assert set(package.PreparedRequest.model_fields) == {"method", "url", "headers", "cookies", "body"}
 

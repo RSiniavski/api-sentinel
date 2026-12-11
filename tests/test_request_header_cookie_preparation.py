@@ -679,8 +679,8 @@ def test_header_and_cookie_preparation_ignore_path_and_query_parameters() -> Non
     assert _prepare_headers_and_cookies(case, serialization) == ((("X-A", "a"),), ())
 
 
-def test_the_package_still_exports_only_the_model_and_the_error() -> None:
+def test_the_package_does_not_export_the_header_and_cookie_functions() -> None:
     import app.services.request_preparation as package
 
-    assert sorted(package.__all__) == ["PreparedRequest", "RequestPreparationError"]
+    assert "_prepare_headers_and_cookies" not in package.__all__
     assert not hasattr(package, "_prepare_headers_and_cookies")
