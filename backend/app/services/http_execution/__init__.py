@@ -9,6 +9,7 @@ from app.services.http_execution.config import ExecutionConfig
 from app.services.http_execution.executor import execute_prepared_case
 from app.services.http_execution.models import ExecutionResult, HttpResponse, TransportFailure
 from app.services.http_execution.run_models import CaseRunResult, PreparationFailure, SuiteRunResult
+from app.services.http_execution.suite_execution import execute_suite
 
 __all__ = [
     "CaseRunResult",
@@ -19,4 +20,5 @@ __all__ = [
     "SuiteRunResult",
     "TransportFailure",
     "execute_prepared_case",
+    "execute_suite",
 ]

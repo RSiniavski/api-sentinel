@@ -751,6 +751,7 @@ def test_the_package_exports_only_the_public_names() -> None:
         "SuiteRunResult",
         "TransportFailure",
         "execute_prepared_case",
+        "execute_suite",
     ]
     for name in package.__all__:
         assert hasattr(package, name)

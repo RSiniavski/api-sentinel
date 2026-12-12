@@ -996,4 +996,5 @@ def test_the_package_exports_the_executor_and_the_models() -> None:
         "SuiteRunResult",
         "TransportFailure",
         "execute_prepared_case",
+        "execute_suite",
     ]
