@@ -743,9 +743,12 @@ def test_the_result_is_frozen_closed_and_strict() -> None:
 
 def test_the_package_exports_only_the_public_names() -> None:
     assert sorted(package.__all__) == [
+        "CaseRunResult",
         "ExecutionConfig",
         "ExecutionResult",
         "HttpResponse",
+        "PreparationFailure",
+        "SuiteRunResult",
         "TransportFailure",
         "execute_prepared_case",
     ]

@@ -988,9 +988,12 @@ def test_the_default_configuration_is_used_when_none_is_given() -> None:
 
 def test_the_package_exports_the_executor_and_the_models() -> None:
     assert sorted(package.__all__) == [
+        "CaseRunResult",
         "ExecutionConfig",
         "ExecutionResult",
         "HttpResponse",
+        "PreparationFailure",
+        "SuiteRunResult",
         "TransportFailure",
         "execute_prepared_case",
     ]

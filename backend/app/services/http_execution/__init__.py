@@ -8,5 +8,15 @@ whether a test passed.
 from app.services.http_execution.config import ExecutionConfig
 from app.services.http_execution.executor import execute_prepared_case
 from app.services.http_execution.models import ExecutionResult, HttpResponse, TransportFailure
+from app.services.http_execution.run_models import CaseRunResult, PreparationFailure, SuiteRunResult
 
-__all__ = ["ExecutionConfig", "ExecutionResult", "HttpResponse", "TransportFailure", "execute_prepared_case"]
+__all__ = [
+    "CaseRunResult",
+    "ExecutionConfig",
+    "ExecutionResult",
+    "HttpResponse",
+    "PreparationFailure",
+    "SuiteRunResult",
+    "TransportFailure",
+    "execute_prepared_case",
+]
