@@ -741,8 +741,14 @@ def test_the_result_is_frozen_closed_and_strict() -> None:
 # Package ----------------------------------------------------------------------------------------
 
 
-def test_the_package_exports_only_the_public_models() -> None:
-    assert sorted(package.__all__) == ["ExecutionConfig", "ExecutionResult", "HttpResponse", "TransportFailure"]
+def test_the_package_exports_only_the_public_names() -> None:
+    assert sorted(package.__all__) == [
+        "ExecutionConfig",
+        "ExecutionResult",
+        "HttpResponse",
+        "TransportFailure",
+        "execute_prepared_case",
+    ]
     for name in package.__all__:
         assert hasattr(package, name)
     assert not hasattr(package, "FailureCode") and not hasattr(package, "_valid_state")
