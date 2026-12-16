@@ -10,6 +10,11 @@ Fixed policies (not configurable): no redirects, no retries, no use of the proce
 what the client itself adds (`Host`, `Content-Length`, and the client's default `Accept`,
 `Accept-Encoding`, `Connection` and `User-Agent`; no Accept or User-Agent policy exists yet).
 
+DNS pinning: a direct connection resolves the hostname once and connects to the returned
+addresses (`pinned_transport.py`), so a later DNS change cannot redirect it; the hostname is kept
+for `Host`, TLS SNI and certificate verification. No address range is refused. A request through
+a proxy (`proxy_url`) is not pinned: the proxy resolves the target host itself.
+
 Cookies: the prepared cookie pairs are sent as one explicit `Cookie` header, appended after
 the prepared headers. The client's cookie argument is never used, and every call builds its
 own client, so a `Set-Cookie` of one response can never reach another request. If a client is
@@ -46,6 +51,7 @@ from app.services.http_execution.models import (
     TransportFailure,
     _EXCEPTION_TYPE,
 )
+from app.services.http_execution.pinned_transport import PinnedTransport
 from app.services.request_preparation import PreparedCase
 
 _MAX_CAUSE_DEPTH = 8
@@ -83,6 +89,16 @@ def _execute(prepared: PreparedCase, config: ExecutionConfig, transport: httpx.B
 
 
 def _build_client(config: ExecutionConfig, transport: httpx.BaseTransport | None) -> httpx.Client:
+    limits = httpx.Limits(
+        max_connections=config.max_connections,
+        max_keepalive_connections=config.max_keepalive_connections,
+    )
+    verify = _verify_argument(config)
+    if transport is None and config.proxy_url is None:
+        # DNS pinning applies only to a direct connection. With a proxy the client uses its own
+        # proxy transport, which resolves the proxy host itself and leaves the target host to the
+        # proxy, so no pinning is claimed for that case (see pinned_transport.py).
+        transport = PinnedTransport(verify=verify, limits=limits)
     return httpx.Client(
         timeout=httpx.Timeout(
             connect=config.connect_timeout,
@@ -90,11 +106,8 @@ def _build_client(config: ExecutionConfig, transport: httpx.BaseTransport | None
             write=config.write_timeout,
             pool=config.pool_timeout,
         ),
-        limits=httpx.Limits(
-            max_connections=config.max_connections,
-            max_keepalive_connections=config.max_keepalive_connections,
-        ),
-        verify=_verify_argument(config),
+        limits=limits,
+        verify=verify,
         proxy=config.proxy_url,
         trust_env=False,
         follow_redirects=False,

@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import socket
 import ssl
-import subprocess
 import threading
 import time
 from collections.abc import Callable, Iterator
@@ -26,6 +25,7 @@ from app.services.http_execution.executor import _classify, _execute, _is_faithf
 from app.services.http_execution.models import _FAILURE_MESSAGES
 from app.services.request_preparation import PreparedCase, PreparedRequest
 from app.services.test_generation.models import GeneratedTestCase
+from tests.tls_certificates import generate_self_signed_certificate
 
 # A loopback server that records raw requests ----------------------------------------------------
 
@@ -622,17 +622,7 @@ def test_a_partial_response_failure_text_is_also_safe() -> None:
 
 @pytest.fixture(scope="module")
 def certificate(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, Path]:
-    directory = tmp_path_factory.mktemp("tls")
-    key, cert = directory / "key.pem", directory / "cert.pem"
-    subprocess.run(
-        [
-            "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(cert),
-            "-days", "2", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost,IP:127.0.0.1",
-        ],
-        check=True,
-        capture_output=True,
-    )
-    return key, cert
+    return generate_self_signed_certificate(tmp_path_factory.mktemp("tls"))
 
 
 def tls_server(certificate: tuple[Path, Path], handler: Callable[[bytes], Any]) -> RawServer:
