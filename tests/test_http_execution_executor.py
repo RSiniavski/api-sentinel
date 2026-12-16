@@ -524,6 +524,77 @@ def test_a_dns_error_in_the_cause_chain_is_classified_as_dns() -> None:
     assert _classify(error, before_response=True) == ("dns_resolution_failed", "connect")
 
 
+# 5b. Host names that cannot be encoded for the lookup ---------------------------------------------
+# `socket.getaddrinfo` raises UnicodeError (not OSError) for them; it must be a normal failure.
+
+INVALID_HOSTS = [
+    "a..b.test",  # empty label
+    "a" * 64 + ".test",  # label over 63 characters
+    "x" * 300 + ".test",  # one label over the total length
+    ".".join(["abcdefghij" * 5] * 6),  # valid labels, 305 characters in total
+]
+_SECRETS = ("PASSWORD123", "TOKEN456", "SECRETUSER", "idna", "label", "codec", "position")
+
+
+def _assert_safe_dns_failure(result: ExecutionResult, *hidden: str) -> None:
+    assert result.response is None
+    assert result.failure is not None
+    assert (result.failure.code, result.failure.phase) == ("dns_resolution_failed", "connect")
+    assert result.failure.message == _FAILURE_MESSAGES["dns_resolution_failed"]
+    assert result.failure.exception_type in {"UnicodeEncodeError", "ConnectError"}
+    text = repr(result.failure) + str(result.failure.model_dump())
+    for part in (*_SECRETS, *hidden):
+        assert part not in text
+
+
+@pytest.mark.parametrize("host", INVALID_HOSTS, ids=["empty-label", "long-label", "long-name", "long-total"])
+def test_an_invalid_target_host_name_is_a_dns_failure_not_an_exception(host: str) -> None:
+    result = run(make_prepared(f"http://{host}:9/items"), connect_timeout=1.0)
+    _assert_safe_dns_failure(result, host)
+
+
+@pytest.mark.parametrize("host", INVALID_HOSTS[:3], ids=["empty-label", "long-label", "long-name"])
+def test_an_invalid_proxy_host_name_is_a_dns_failure_not_an_exception(host: str) -> None:
+    result = run(make_prepared("http://127.0.0.1:9/items"), proxy_url=f"http://{host}:3128", connect_timeout=1.0)
+    _assert_safe_dns_failure(result, host)
+
+
+def test_proxy_credentials_and_request_values_do_not_reach_the_failure() -> None:
+    prepared = make_prepared(
+        "http://a..b.test/items?token=TOKEN456", headers=(("Authorization", "Bearer TOKEN456"),), body=b"SECRETUSER"
+    )
+    direct = run(prepared, connect_timeout=1.0)
+    proxied = run(prepared, proxy_url="http://SECRETUSER:PASSWORD123@c..d.test:3128", connect_timeout=1.0)
+    _assert_safe_dns_failure(direct, "a..b.test", "items")
+    _assert_safe_dns_failure(proxied, "c..d.test", "items")
+
+
+def test_an_encoding_error_is_a_name_failure_only_before_a_response() -> None:
+    error = UnicodeEncodeError("idna", "a..b", 2, 3, "label empty or too long")
+    assert _classify(error, before_response=True) == ("dns_resolution_failed", "connect")
+    # After a response exists the same exception is not a lookup problem and keeps the old default.
+    assert _classify(error, before_response=False) == ("transport_error", "receive")
+    assert _classify(UnicodeError("x"), before_response=False) == ("transport_error", "receive")
+
+
+def test_an_encoding_error_while_the_response_is_read_is_not_turned_into_a_dns_failure() -> None:
+    def stream() -> Iterator[bytes]:
+        yield b"abc"
+        raise UnicodeEncodeError("idna", "a..b", 2, 3, "label empty or too long")
+
+    # The body is read as raw bytes, so no text decoding happens there. An exception that is not a
+    # client or network error is a programming error and is still not caught, as before.
+    with pytest.raises(UnicodeError):
+        via_mock(make_prepared("http://example.test/"), lambda request: httpx.Response(200, content=stream()))
+
+
+def test_an_encoding_error_before_any_response_from_a_transport_is_a_dns_failure() -> None:
+    error = UnicodeEncodeError("idna", "a..b", 2, 3, "label empty or too long")
+    result = via_mock(make_prepared("http://example.test/"), raising(error))
+    _assert_safe_dns_failure(result, "example.test")
+    assert result.failure is not None and result.failure.exception_type == "UnicodeEncodeError"
+
+
 # 6. Exception mapping -----------------------------------------------------------------------------
 
 

@@ -138,7 +138,11 @@ def _send(client: httpx.Client, prepared: PreparedCase, config: ExecutionConfig)
     started = time.perf_counter()
     try:
         response = client.send(request, stream=True)
-    except (httpx.HTTPError, OSError) as error:
+    except (httpx.HTTPError, OSError, UnicodeError) as error:
+        # UnicodeError: `socket.getaddrinfo` raises it for a host name the IDNA encoder rejects
+        # (an empty label, a label over 63 characters, a name over the total length). It is not
+        # an OSError and httpx does not wrap it; `_classify` treats it as a failed name lookup,
+        # and only here, before any response exists.
         code, phase = _classify(error, before_response=True)
         return _failed(prepared, code, phase, error)
     try:
@@ -208,6 +212,10 @@ def _is_faithful(request: httpx.Request, prepared: PreparedCase, headers: list[t
 
 def _classify(error: BaseException, *, before_response: bool) -> tuple[FailureCode, FailurePhase]:
     """The failure code and phase of a client or network exception (see the module table)."""
+    if before_response and isinstance(error, UnicodeError):
+        # Reached only from the connection attempt of `client.send`: the host name (of the target,
+        # or of the proxy) could not be encoded for the lookup. Never applied after a response.
+        return "dns_resolution_failed", "connect"
     if isinstance(error, httpx.ConnectTimeout):
         return "connect_timeout", "connect"
     if isinstance(error, httpx.PoolTimeout):

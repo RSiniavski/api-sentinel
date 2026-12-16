@@ -608,6 +608,37 @@ def test_a_generated_suite_runs_against_a_loopback_server_in_order() -> None:
     assert all(item.case is case for item, case in zip(result.results, suite.cases))
 
 
+def test_a_suite_with_an_invalid_host_name_completes_and_keeps_every_result() -> None:
+    api = make_api({"/a": ("get",)})
+    suite = make_suite(
+        make_case("missing", path="/nowhere"),  # a preparation failure before the network cases
+        make_case("net-1"),
+        make_case("net-2"),
+        make_case("net-3"),
+    )
+    for base_url in ("http://a..b.test", f"http://{'a' * 64}.test", f"http://{'x' * 300}.test"):
+        result = execute_suite(suite, api, base_url, ExecutionConfig(connect_timeout=1.0))
+        assert [item.index for item in result.results] == [0, 1, 2, 3]
+        assert result.results[0].preparation_failure is not None
+        assert result.results[0].execution is None
+        for item in result.results[1:]:
+            assert item.preparation_failure is None and item.execution is not None
+            failure = item.execution.failure
+            assert item.execution.response is None and failure is not None
+            assert (failure.code, failure.phase) == ("dns_resolution_failed", "connect")
+            assert base_url.split("//")[1] not in repr(failure)
+            assert "idna" not in repr(failure) and "codec" not in repr(failure)
+
+
+def test_a_suite_with_an_invalid_proxy_host_name_completes() -> None:
+    api = make_api({"/a": ("get",)})
+    suite = make_suite(make_case("one"), make_case("two"))
+    config = ExecutionConfig(proxy_url="http://a..b.test:3128", connect_timeout=1.0)
+    result = execute_suite(suite, api, "http://127.0.0.1:9", config)
+    codes = [(item.execution.failure.code, item.execution.failure.phase) for item in result.results if item.execution and item.execution.failure]
+    assert codes == [("dns_resolution_failed", "connect")] * 2
+
+
 # Package -----------------------------------------------------------------------------------------
 
 
