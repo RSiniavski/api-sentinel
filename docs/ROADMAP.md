@@ -149,7 +149,7 @@ Still planned:
 
 ## 6. Phase 5 — Test Execution Engine
 
-**Status:** Planned. This is the next phase; it has not started.
+**Status:** In progress. The phase is not complete: the items under "Not yet implemented" below are still open.
 
 Objectives:
 
@@ -164,6 +164,24 @@ Objectives:
 Expected result:
 
 Generated tests can be executed against configured API environments with useful diagnostics.
+
+Implemented so far (checked in `backend/app/services/request_preparation/` and `backend/app/services/http_execution/`):
+
+- Request preparation: a generated test case becomes a `PreparedCase` (URL with path and query, headers, cookies and a JSON body) only when every part is prepared; otherwise a `RequestPreparationError` with a stable code is raised.
+- Execution configuration and result models: `ExecutionConfig` (timeouts, response size limit, TLS verification, optional CA bundle, optional proxy, connection limits), `ExecutionResult`, `HttpResponse`, `TransportFailure`.
+- A synchronous HTTP executor (`execute_prepared_case`, based on `httpx`): one request per prepared case, no redirects, no retries. The result is a response with status, headers, body (up to the size limit) and elapsed time, or a classified failure without sensitive text. It does not decide whether a test passed.
+- Sequential suite execution (`execute_suite`) with an explicit `base_url`, returning a `SuiteRunResult` with one result for each case.
+- A DNS-pinned transport for direct connections, and classification of invalid host-name encoding as a DNS resolution failure. Target access decisions are in ADR-013.
+- Execution is not exposed through any API route or UI yet.
+
+Not yet implemented:
+
+- Authentication handling.
+- Response validation, contract validation and PASS/FAIL results.
+- Run-level controls (overall timeout, cancellation, rate limiting).
+- Environment configuration for the base URL (it is passed to `execute_suite` explicitly).
+- Storing execution results (results exist only as in-memory models).
+- SSRF protection, any destination policy and target authorization. Basic Edition supports local, private and public targets and leaves target authorization to the user (ADR-013). These must be assessed before execution is exposed through an API or UI.
 
 ## 7. Phase 6 — Persistence and History
 

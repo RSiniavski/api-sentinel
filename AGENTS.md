@@ -108,8 +108,10 @@ The project currently uses:
 - pydantic-settings
 - pytest
 - httpx
+- httpcore (pinned directly, because the DNS-pinned transport depends on its internals)
 - openapi-spec-validator
 - PyYAML
+- cryptography (used by the TLS test certificate helper in tests only)
 
 Dependencies are pinned in the project configuration. Inspect the actual dependency files before changing versions or adding packages.
 
@@ -337,6 +339,10 @@ In particular:
 - Avoid unsafe YAML parsing.
 - Be careful with external references and network access.
 - Consider SSRF risks when implementing API request execution.
+- Execution target model (ADR-013): Basic Edition supports local, private and public targets, and the user is responsible for being authorized to test the target. Do not add a public-IP-only rule, a target registry, an IP allowlist, an approval workflow or a Local/Hosted target classification without a Product Owner decision.
+- Do not describe DNS pinning as SSRF protection or as authorization: it is connection consistency only. Do not describe SSRF protection or target authorization as implemented.
+- Proxy-mediated connections are not DNS-pinned; keep that limitation explicit.
+- Before execution is exposed through an API or UI, raise the authorization and SSRF assessment (ADR-013, point 6).
 - Apply sensible request timeouts and execution limits.
 - Avoid unbounded recursion and uncontrolled resource consumption.
 - Keep error reporting useful without exposing sensitive information.
@@ -392,6 +398,20 @@ Planned, not yet implemented in the generator:
 - Resolving Example Object references (`#/components/examples/`) and retrieving `externalValue`; such examples are skipped as candidates and no network request is made to obtain example values.
 - Type-specific required fields (for example `apiKey` `name` and `in`) are not planned Generator work: the OpenAPI Parser already enforces them (see the security scheme responsibility boundary above). Authentication itself belongs to the later Test Execution Engine.
 - Contract validation of responses, which belongs to the later Test Execution Engine.
+
+### Phase 5 — Test Execution Engine (in progress)
+
+Phase 5 is not complete (see `docs/ROADMAP.md`). Implemented and verified in the code:
+
+- `backend/app/services/request_preparation/`: `prepare_case` returns a `PreparedCase` or raises `RequestPreparationError`; nothing is partially prepared.
+- `backend/app/services/http_execution/`: `ExecutionConfig`, `execute_prepared_case` (`executor.py`), `execute_suite` and the run models (`suite_execution.py`, `run_models.py`), and `pinned_transport.py`. Fixed policies: no redirects, no retries, no environment variables, HTTP/1.1. A result never says whether a test passed. Failure results keep a fixed message and the exception class name only.
+- `execute_suite` takes an explicit `base_url`, runs cases one by one in suite order, sends every HTTP method as prepared, and is limited to 50,000 cases. Only `ParameterResolutionError` and `RequestPreparationError` are converted to a `PreparationFailure`; other exceptions propagate.
+- DNS pinning (ADR-013): `PinnedNetworkBackend` resolves with `getaddrinfo` once per new connection, connects in resolver order with fallback and keeps the full socket address (an IPv6 scope id too). `PinnedTransport` is used only when no proxy is configured; with `proxy_url` the client uses httpx's own proxy transport and nothing is pinned. The URL is unchanged, so `Host`, TLS SNI and hostname verification keep the original name. No address range is refused.
+- The pinned transport depends on two internals, both isolated in `pinned_transport.py` and guarded by contract tests in `tests/test_http_execution_pinning.py`: `httpx.HTTPTransport._pool` and `httpcore._backends.sync.SyncStream`. They were checked with httpx 0.28.1 and httpcore 1.0.9, so `httpcore` is pinned in `requirements.txt`. Change these versions only after re-checking them.
+- Connection failures are classified in `executor._classify`, for example `dns_resolution_failed`, `connection_failed`, `connect_timeout`, `tls_certificate_invalid`. A `UnicodeError` from an invalid host name raised before a response counts as `dns_resolution_failed` in the `connect` phase.
+- The TLS tests create their certificate with `tests/tls_certificates.py` (the `cryptography` package), not with an external `openssl` program.
+
+Not implemented: authentication handling, response validation, run-level controls, result storage, SSRF protection and target authorization.
 
 ### Known limitations of implemented features
 

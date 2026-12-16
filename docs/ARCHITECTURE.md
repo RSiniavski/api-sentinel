@@ -109,6 +109,8 @@ Main responsibilities:
 
 The execution engine must operate with appropriate security and resource restrictions.
 
+The target access model (supported targets, the user's authorization responsibility, DNS pinning for direct connections and the proxy limitation) is recorded in ADR-013. The status of each security control is listed in §6.
+
 ### 3.6 Database
 
 Responsible for persistent storage.
@@ -192,13 +194,47 @@ Initial considerations:
 
 - Secure credential storage.
 - Protection against SSRF.
-- Restrictions on target API addresses.
+- Handling of target API addresses (Basic Edition applies no address-range restriction; see ADR-013).
 - Execution timeouts and resource limits.
 - Isolation of test execution.
 - Input validation.
 - Authorization checks.
 - Secret redaction in logs.
 - Protection against accidental destructive operations.
+
+### 6.1 Status of execution-time controls
+
+Documented considerations are not implemented controls. The status below was checked against `backend/app/services/http_execution/` for Phase 5.
+
+Implemented:
+
+- Timeouts for each request: connect, read, write and pool. There is no overall timeout for a request or a run.
+- A response size limit, applied to the bytes while they are read (default 10 MiB).
+- Connection pool limits, sequential execution, and a limit of 50,000 cases for one suite run.
+- Fixed policies: no redirect following, no retries, no use of proxy or certificate environment variables, HTTP/1.1 only.
+- TLS certificate verification, on by default. It can be turned off, or a custom CA bundle can be set, in `ExecutionConfig`.
+- Failure results hold a fixed message and the exception class name only, never a URL, header, body or exception text.
+- DNS pinning for direct connections (ADR-013). It provides connection consistency. It does not filter addresses and does not authorize anything.
+
+Not implemented:
+
+- SSRF protection and any destination (address-range) policy.
+- Target authorization of any kind. The user is responsible (ADR-013).
+- Confirmation or blocking of destructive HTTP methods.
+- Credential storage and authentication handling.
+- Run-level controls: overall timeout, cancellation, rate limiting and concurrency control.
+- Isolation of test execution.
+- DNS pinning of proxy-mediated connections: the proxy resolves the target host itself.
+
+By decision, Basic Edition will not add a public-IP-only restriction, a mandatory target registry, an IP allowlist, an approval workflow or a Local/Hosted target classification (ADR-013).
+
+Documented risks that remain:
+
+- SSRF: the machine that runs the engine can send requests to any host it can reach, including internal services and link-local metadata addresses.
+- DNS rebinding: a name can resolve differently at different times. The pinned transport removes this gap inside one direct connection only. A proxy resolves the target itself.
+- Misuse against a target the user is not authorized to test.
+
+Any future API or UI exposure of execution must be assessed for authorization and SSRF protections before it is open to untrusted users.
 
 ## 7. Extensibility
 

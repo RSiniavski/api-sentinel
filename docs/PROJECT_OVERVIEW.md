@@ -99,9 +99,9 @@ The architecture should allow future AI integration without requiring a complete
 Security must be considered from the beginning.
 
 - Protect authentication credentials and API tokens.
-- Prevent SSRF and unauthorized access to internal network resources.
+- Treat SSRF and unauthorized access to internal network resources as documented risks. Basic Edition supports local, private and public targets and leaves target authorization to the user (ADR-013). SSRF protection is not implemented and must be assessed before execution is exposed through an API or UI.
 - Isolate test execution.
-- Avoid destructive operations without explicit authorization.
+- Destructive operations: the user chooses what is run. The executor sends every HTTP method as prepared and has no confirmation step yet (ADR-013).
 - Separate API test failures from infrastructure and execution errors.
 - Keep execution logs useful without exposing secrets.
 - Apply resource and execution limits.

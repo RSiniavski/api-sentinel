@@ -193,10 +193,10 @@ The project's own test suite must be kept separate from tests executed against u
 Technology selection and implementation must account for:
 
 - Secret storage and redaction.
-- SSRF protection.
+- SSRF protection (a documented risk, not implemented; see ADR-013).
 - Request and execution timeouts.
 - Resource limits.
-- Target API restrictions.
+- Target API access: Basic Edition applies no address restrictions, and target authorization is the user's responsibility (ADR-013).
 - Safe handling of uploaded specifications.
 - Isolation of test execution.
 

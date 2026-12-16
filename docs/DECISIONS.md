@@ -281,4 +281,34 @@ Validate the complete dependency stack before committing to a production Python 
 
 ---
 
+## ADR-013 — Execution Target Access Model and DNS Pinning
+
+**Status:** Accepted
+
+**Date:** 2026-12-16
+
+### Context
+
+The Test Execution Engine sends requests to APIs chosen by the user. Many legitimate targets are not public: a local development server, a service on a private network, an API inside a cloud VPC, or an API reachable only through a VPN. A hostname can also resolve to a different address at connection time than at an earlier lookup (DNS rebinding).
+
+### Decision
+
+1. **Supported targets.** Basic Edition supports local, private and public API targets, including loopback, local-network, VPC, VPN and public addresses. There is no public-IP-only restriction. There is no mandatory target registry, IP allowlist, approval workflow or Local/Hosted target classification.
+2. **Authorization responsibility.** API Sentinel is a testing tool. The user is responsible for being authorized to test the target they select. This records who is responsible; it is not a technical control and does not guarantee that a target is safe or authorized.
+3. **Address handling.** The executor does not refuse loopback, private, link-local, VPN-like or public addresses. No address-range or destination policy is implemented.
+4. **DNS pinning for direct connections.** For a new direct connection the transport resolves the target hostname once and connects to the resolved addresses, in the order the resolver returned them, trying the next one if a connect fails. It does not resolve the name again for that connection. The request URL is not changed, so the original hostname is still used for the HTTP `Host` header, TLS SNI and certificate hostname verification. DNS pinning provides connection consistency and reproducibility. It is not an address filter and not an authorization check. It applies per connection: each prepared case is sent with its own client, so a later case resolves the name again.
+5. **Proxy limitation.** Direct connections use the DNS-pinned transport. When an HTTP proxy is configured (`ExecutionConfig.proxy_url`), the proxy resolves the target hostname itself, so target DNS pinning does not apply to the proxy-mediated target connection. The connection to the proxy host is not pinned either. A proxy connection does not have the DNS guarantees of a direct connection.
+6. **Exposure gate.** Execution is currently a library operation (`execute_suite`); no API route or UI calls it. Before execution is exposed through an API or UI, and in particular to untrusted users, authorization and SSRF protections must be assessed and decided. SSRF protection and target authorization are not implemented.
+7. **Request methods.** Requests are sent as prepared for every HTTP method (including POST, PUT, PATCH and DELETE). No confirmation or blocking of destructive operations is implemented.
+
+### Consequences
+
+- Local, private and VPN-only APIs can be tested.
+- A machine that runs API Sentinel can be pointed at anything it can reach. Running it as a shared or hosted service therefore needs the assessment in point 6 first.
+- DNS rebinding and SSRF stay documented risks (see `ARCHITECTURE.md` §6). The pinned transport makes a connection use the address from its own lookup, which any future destination policy would need, but it enforces no policy itself.
+- Proxy-mediated traffic is outside the DNS guarantee of point 4.
+- The security status of each control is kept in `ARCHITECTURE.md` §6; implementation details are in `AGENTS.md` §12.
+
+---
+
 **Maintenance rule:** New significant architectural or technical decisions should be added as new ADR entries. Existing accepted decisions should not be silently rewritten; superseded decisions must retain their history.
