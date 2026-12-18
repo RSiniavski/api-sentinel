@@ -1049,10 +1049,18 @@ def test_the_default_configuration_is_used_when_none_is_given() -> None:
 
 def test_the_package_exports_the_executor_and_the_models() -> None:
     assert sorted(package.__all__) == [
+        "ApiKeyCredential",
+        "AppliedScheme",
+        "AuthenticationCredentials",
+        "AuthenticationPlan",
+        "BasicCredential",
+        "BearerCredential",
         "CaseRunResult",
+        "CredentialConfigurationError",
         "ExecutionConfig",
         "ExecutionResult",
         "HttpResponse",
+        "NamedCredential",
         "PreparationFailure",
         "SuiteRunResult",
         "TransportFailure",

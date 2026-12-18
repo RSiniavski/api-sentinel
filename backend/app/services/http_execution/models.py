@@ -7,6 +7,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
+from app.services.http_execution.authentication import AuthenticationPlan
 from app.services.openapi.models import Model
 from app.services.request_preparation import PreparedCase
 
@@ -110,11 +111,16 @@ class ExecutionResult(Model):
     Exactly one of three states is valid: a complete response and no failure; a partial
     response (`body_complete` False) with the failure that stopped the body; or a failure and
     no response. An HTTP error status with a complete body is a response, not a failure.
+
+    `authentication` is the non-secret record of the authentication applied to the request (None
+    when no authentication was involved). `prepared` never holds credentials. The response is
+    stored as received: a server may echo a credential in it.
     """
 
     prepared: PreparedCase
     response: HttpResponse | None = None
     failure: TransportFailure | None = None
+    authentication: AuthenticationPlan | None = None
 
     @model_validator(mode="after")
     def _valid_state(self) -> ExecutionResult:

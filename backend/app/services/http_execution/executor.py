@@ -7,13 +7,21 @@ and an HTTP 4xx or 5xx answer is an ordinary response.
 
 Fixed policies (not configurable): no redirects, no retries, no use of the process environment
 (`trust_env=False`), HTTP/1.1 only, no total timeout. Nothing is added to the request except
-what the client itself adds (`Host`, `Content-Length`, and the client's default `Accept`,
+the authentication given to `execute_prepared_case` and what the client itself adds (`Host`, `Content-Length`, and the client's default `Accept`,
 `Accept-Encoding`, `Connection` and `User-Agent`; no Accept or User-Agent policy exists yet).
 
 DNS pinning: a direct connection resolves the hostname once and connects to the returned
 addresses (`pinned_transport.py`), so a later DNS change cannot redirect it; the hostname is kept
 for `Host`, TLS SNI and certificate verification. No address range is refused. A request through
 a proxy (`proxy_url`) is not pinned: the proxy resolves the target host itself.
+
+Authentication: the wire values of `authentication` (see `authentication.py`) are added to the
+outgoing request only: headers after the prepared headers, cookies after the prepared cookies,
+query parameters after the prepared query. They are never stored in the `PreparedCase` or in the
+result; the result keeps only the non-secret `AuthenticationPlan`. `HttpResponse.url` is the
+prepared URL, so an API key sent in the query string is not exposed through it. This module does
+not decide which credentials apply; that is resolved before the call. A server may echo a
+credential in its response; the response data is stored as received (no scrubbing).
 
 Cookies: the prepared cookie pairs are sent as one explicit `Cookie` header, appended after
 the prepared headers. The client's cookie argument is never used, and every call builds its
@@ -37,10 +45,12 @@ import socket
 import ssl
 import time
 from collections.abc import Iterator
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
+from pydantic import SecretStr
 
+from app.services.http_execution.authentication import AuthenticationPlan, WireAuthentication
 from app.services.http_execution.config import ExecutionConfig
 from app.services.http_execution.models import (
     _FAILURE_MESSAGES,
@@ -65,8 +75,14 @@ _MAX_CAUSE_DEPTH = 8
 _SETUP_ERRORS = (httpx.InvalidURL, ValueError, ImportError, OSError)
 
 
-def execute_prepared_case(prepared: PreparedCase, config: ExecutionConfig | None = None) -> ExecutionResult:
+def execute_prepared_case(
+    prepared: PreparedCase,
+    config: ExecutionConfig | None = None,
+    authentication: WireAuthentication | None = None,
+) -> ExecutionResult:
     """Send `prepared` once and report what happened at transport level.
+
+    `authentication`, when given, is added to the outgoing request only (see the module text).
 
     A wrong argument type raises TypeError. Transport problems are returned as a
     TransportFailure inside the result; exceptions that are not client or network errors
@@ -76,16 +92,24 @@ def execute_prepared_case(prepared: PreparedCase, config: ExecutionConfig | None
         raise TypeError("prepared must be a PreparedCase")
     if config is not None and not isinstance(config, ExecutionConfig):
         raise TypeError("config must be an ExecutionConfig")
-    return _execute(prepared, config if config is not None else ExecutionConfig(), None)
+    if authentication is not None and not isinstance(authentication, WireAuthentication):
+        raise TypeError("authentication must be a WireAuthentication")
+    return _execute(prepared, config if config is not None else ExecutionConfig(), None, authentication)
 
 
-def _execute(prepared: PreparedCase, config: ExecutionConfig, transport: httpx.BaseTransport | None) -> ExecutionResult:
+def _execute(
+    prepared: PreparedCase,
+    config: ExecutionConfig,
+    transport: httpx.BaseTransport | None,
+    authentication: WireAuthentication | None = None,
+) -> ExecutionResult:
+    plan = authentication.plan if authentication is not None else None
     try:
         client = _build_client(config, transport)
     except _SETUP_ERRORS as error:
-        return _failed(prepared, "transport_error", "prepare", error)
+        return _failed(prepared, "transport_error", "prepare", error, plan)
     with client:
-        return _send(client, prepared, config)
+        return _send(client, prepared, config, authentication)
 
 
 def _build_client(config: ExecutionConfig, transport: httpx.BaseTransport | None) -> httpx.Client:
@@ -123,17 +147,30 @@ def _verify_argument(config: ExecutionConfig) -> bool | ssl.SSLContext:
     return True
 
 
-def _send(client: httpx.Client, prepared: PreparedCase, config: ExecutionConfig) -> ExecutionResult:
+def _send(
+    client: httpx.Client,
+    prepared: PreparedCase,
+    config: ExecutionConfig,
+    authentication: WireAuthentication | None = None,
+) -> ExecutionResult:
     request_data = prepared.request
+    plan = authentication.plan if authentication is not None else None
     headers = list(request_data.headers)
-    if request_data.cookies:
-        headers.append(("Cookie", "; ".join(f"{name}={value}" for name, value in request_data.cookies)))
+    cookies = list(request_data.cookies)
+    url = request_data.url
+    if authentication is not None:
+        # The only place where secret values are read; they go to the outgoing request only.
+        headers.extend((name, value.get_secret_value()) for name, value in authentication.headers)
+        cookies.extend((name, value.get_secret_value()) for name, value in authentication.cookies)
+        url = _with_query(url, authentication.query)
+    if cookies:
+        headers.append(("Cookie", "; ".join(f"{name}={value}" for name, value in cookies)))
     try:
-        request = client.build_request(request_data.method, request_data.url, headers=headers, content=request_data.body)
+        request = client.build_request(request_data.method, url, headers=headers, content=request_data.body)
     except (httpx.InvalidURL, UnicodeError, ValueError, TypeError) as error:
-        return _failed(prepared, "request_not_sendable", "prepare", error)
-    if not _is_faithful(request, prepared, headers):
-        return _failed(prepared, "request_not_sendable", "prepare", None)
+        return _failed(prepared, "request_not_sendable", "prepare", error, plan)
+    if not _is_faithful(request, prepared, headers, url):
+        return _failed(prepared, "request_not_sendable", "prepare", None, plan)
 
     started = time.perf_counter()
     try:
@@ -144,16 +181,30 @@ def _send(client: httpx.Client, prepared: PreparedCase, config: ExecutionConfig)
         # an OSError and httpx does not wrap it; `_classify` treats it as a failed name lookup,
         # and only here, before any response exists.
         code, phase = _classify(error, before_response=True)
-        return _failed(prepared, code, phase, error)
+        return _failed(prepared, code, phase, error, plan)
     try:
-        return _read(prepared, response, config, started)
+        return _read(prepared, response, config, started, plan)
     finally:
         response.close()
 
 
-def _read(prepared: PreparedCase, response: httpx.Response, config: ExecutionConfig, started: float) -> ExecutionResult:
+def _with_query(url: str, pairs: tuple[tuple[str, SecretStr], ...]) -> str:
+    """`url` with the authentication query parameters appended, encoded like the prepared ones."""
+    if not pairs:
+        return url
+    extra = "&".join(f"{quote(name, safe='')}={quote(value.get_secret_value(), safe='')}" for name, value in pairs)
+    return url + ("&" if "?" in url else "?") + extra
+
+
+def _read(
+    prepared: PreparedCase,
+    response: httpx.Response,
+    config: ExecutionConfig,
+    started: float,
+    plan: AuthenticationPlan | None = None,
+) -> ExecutionResult:
     if not 100 <= response.status_code <= 599:
-        return _failed(prepared, "protocol_error", "receive", None)
+        return _failed(prepared, "protocol_error", "receive", None, plan)
     limit = config.max_response_bytes
     chunks: list[bytes] = []
     size = 0
@@ -170,17 +221,19 @@ def _read(prepared: PreparedCase, response: httpx.Response, config: ExecutionCon
     except (httpx.HTTPError, OSError) as error:
         code, phase = _classify(error, before_response=False)
         failure = _failure(code, phase, error)
+    # The prepared URL, not the sent one: the sent URL may carry an API key in its query string.
+    # Redirects are not followed, so it is the URL this response answered.
     http_response = HttpResponse(
         status_code=response.status_code,
         reason_phrase=response.reason_phrase,
         http_version=response.http_version,
         headers=tuple(response.headers.raw),
         body=b"".join(chunks),
-        url=str(response.url),
+        url=prepared.request.url,
         elapsed_seconds=max(0.0, time.perf_counter() - started),
         body_complete=failure is None,
     )
-    return ExecutionResult(prepared=prepared, response=http_response, failure=failure)
+    return ExecutionResult(prepared=prepared, response=http_response, failure=failure, authentication=plan)
 
 
 def _raw_chunks(response: httpx.Response) -> Iterator[bytes]:
@@ -189,14 +242,19 @@ def _raw_chunks(response: httpx.Response) -> Iterator[bytes]:
             yield chunk
 
 
-def _is_faithful(request: httpx.Request, prepared: PreparedCase, headers: list[tuple[str, str]]) -> bool:
+def _is_faithful(
+    request: httpx.Request, prepared: PreparedCase, headers: list[tuple[str, str]], url: str | None = None
+) -> bool:
     """True when the client built exactly the prepared method, target, body and headers.
+
+    `url` is the URL that was meant to be sent (the prepared URL plus any authentication query);
+    it defaults to the prepared URL.
 
     Headers must appear in the prepared order (the client may add others around them), with
     ASCII names and UTF-8 values.
     """
     data = prepared.request
-    parts = urlsplit(data.url)
+    parts = urlsplit(url if url is not None else data.url)
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     if request.method != data.method or request.url.raw_path.decode("ascii", "replace") != target:
         return False
@@ -267,9 +325,13 @@ def _failure(code: FailureCode, phase: FailurePhase, error: BaseException | None
 
 
 def _failed(
-    prepared: PreparedCase, code: FailureCode, phase: FailurePhase, error: BaseException | None
+    prepared: PreparedCase,
+    code: FailureCode,
+    phase: FailurePhase,
+    error: BaseException | None,
+    plan: AuthenticationPlan | None = None,
 ) -> ExecutionResult:
-    return ExecutionResult(prepared=prepared, failure=_failure(code, phase, error))
+    return ExecutionResult(prepared=prepared, failure=_failure(code, phase, error), authentication=plan)
 
 
 def _exception_type(error: BaseException | None) -> str | None:

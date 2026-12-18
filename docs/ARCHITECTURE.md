@@ -215,13 +215,15 @@ Implemented:
 - TLS certificate verification, on by default. It can be turned off, or a custom CA bundle can be set, in `ExecutionConfig`.
 - Failure results hold a fixed message and the exception class name only, never a URL, header, body or exception text.
 - DNS pinning for direct connections (ADR-013). It provides connection consistency. It does not filter addresses and does not authorize anything.
+- Authentication (ADR-014): API key (header, query, cookie), HTTP Bearer and HTTP Basic, resolved from the effective security of each case. Credentials are supplied per run, are not part of the config, the generated models or the results, and are held in memory only. A non-secret record of what was applied is kept in the result.
 
 Not implemented:
 
 - SSRF protection and any destination (address-range) policy.
 - Target authorization of any kind. The user is responsible (ADR-013).
 - Confirmation or blocking of destructive HTTP methods.
-- Credential storage and authentication handling.
+- Credential storage (credentials exist in memory for one run only).
+- Authentication for OAuth2, OpenID Connect, mutualTLS and other HTTP schemes: these are reported as unsupported and never sent unauthenticated (unless an anonymous alternative is declared).
 - Run-level controls: overall timeout, cancellation, rate limiting and concurrency control.
 - Isolation of test execution.
 - DNS pinning of proxy-mediated connections: the proxy resolves the target host itself.
@@ -233,6 +235,7 @@ Documented risks that remain:
 - SSRF: the machine that runs the engine can send requests to any host it can reach, including internal services and link-local metadata addresses.
 - DNS rebinding: a name can resolve differently at different times. The pinned transport removes this gap inside one direct connection only. A proxy resolves the target itself.
 - Misuse against a target the user is not authorized to test.
+- Credentials: a server may echo a credential in a response, and stored responses are not scrubbed. Credentials sent over plain HTTP, through a proxy or with TLS verification off can be read on the wire (ADR-014).
 
 Any future API or UI exposure of execution must be assessed for authorization and SSRF protections before it is open to untrusted users.
 

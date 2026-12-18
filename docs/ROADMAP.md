@@ -172,11 +172,12 @@ Implemented so far (checked in `backend/app/services/request_preparation/` and `
 - A synchronous HTTP executor (`execute_prepared_case`, based on `httpx`): one request per prepared case, no redirects, no retries. The result is a response with status, headers, body (up to the size limit) and elapsed time, or a classified failure without sensitive text. It does not decide whether a test passed.
 - Sequential suite execution (`execute_suite`) with an explicit `base_url`, returning a `SuiteRunResult` with one result for each case.
 - A DNS-pinned transport for direct connections, and classification of invalid host-name encoding as a DNS resolution failure. Target access decisions are in ADR-013.
+- Authentication (ADR-014): API key in header, query and cookie, HTTP Bearer and HTTP Basic, with OR/AND/anonymous semantics, conflict detection, authentication failures as preparation failures, and a non-secret authentication record in each result. Credentials are supplied per run, separately from `ExecutionConfig`.
 - Execution is not exposed through any API route or UI yet.
 
 Not yet implemented:
 
-- Authentication handling.
+- Authentication for OAuth2, OpenID Connect, mutualTLS and other HTTP schemes (reported as unsupported), token acquisition or refresh, and storing credentials.
 - Response validation, contract validation and PASS/FAIL results.
 - Run-level controls (overall timeout, cancellation, rate limiting).
 - Environment configuration for the base URL (it is passed to `execute_suite` explicitly).

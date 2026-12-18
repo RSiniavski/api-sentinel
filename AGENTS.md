@@ -343,6 +343,7 @@ In particular:
 - Do not describe DNS pinning as SSRF protection or as authorization: it is connection consistency only. Do not describe SSRF protection or target authorization as implemented.
 - Proxy-mediated connections are not DNS-pinned; keep that limitation explicit.
 - Before execution is exposed through an API or UI, raise the authorization and SSRF assessment (ADR-013, point 6).
+- Credentials (ADR-014): never put them in `ExecutionConfig`, the API model, generated models, `PreparedCase`, diagnostics, results or logs, and never log wire authentication data. Use `SecretStr`, and read a secret only at the last moment. Do not add automatic fallback to another alternative or to anonymous access, and do not describe response echo as handled.
 - Apply sensible request timeouts and execution limits.
 - Avoid unbounded recursion and uncontrolled resource consumption.
 - Keep error reporting useful without exposing sensitive information.
@@ -411,7 +412,9 @@ Phase 5 is not complete (see `docs/ROADMAP.md`). Implemented and verified in the
 - Connection failures are classified in `executor._classify`, for example `dns_resolution_failed`, `connection_failed`, `connect_timeout`, `tls_certificate_invalid`. A `UnicodeError` from an invalid host name raised before a response counts as `dns_resolution_failed` in the `connect` phase.
 - The TLS tests create their certificate with `tests/tls_certificates.py` (the `cryptography` package), not with an external `openssl` program.
 
-Not implemented: authentication handling, response validation, run-level controls, result storage, SSRF protection and target authorization.
+- Authentication (ADR-014, `http_execution/authentication.py`): `AuthenticationCredentials` (`ApiKeyCredential`, `BearerCredential`, `BasicCredential`, keyed by scheme name) is the separate `credentials` argument of `execute_suite`. `_run_case` calls `resolve_authentication` (uses `case.security` and `api.components.security_schemes`; returns `None` when no authentication is involved) and `apply_authentication` (conflicts, builds `WireAuthentication`) after `prepare_case`, then `execute_prepared_case(prepared, config, authentication=wire)`; without authentication the old call is made unchanged. The executor adds the wire values to the request only (headers after prepared headers, cookies after prepared cookies, query after the prepared query), checks fidelity against them, records `AuthenticationPlan` in `ExecutionResult.authentication`, and sets `HttpResponse.url` to the prepared URL. Failures use `PreparationFailure(source="authentication")` with the five `authentication_*` codes. Run-level structural errors raise `CredentialConfigurationError`; everything that depends on the case is per case. The helper names `_TOKEN`, `_COOKIE_VALUE`, `_MANAGED_HEADERS` and `_TRANSPORT_HEADERS` are imported from request preparation so that the header and cookie rules stay in one place.
+
+Not implemented: response validation, run-level controls, result storage, authentication for OAuth2, OpenID Connect, mutualTLS and other HTTP schemes, SSRF protection and target authorization.
 
 ### Known limitations of implemented features
 

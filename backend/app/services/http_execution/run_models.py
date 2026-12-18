@@ -19,6 +19,7 @@ from typing import Literal
 
 from pydantic import ConfigDict, Field, field_validator, model_validator
 
+from app.services.http_execution.authentication import AUTHENTICATION_FAILURE_CODES
 from app.services.http_execution.models import ExecutionResult
 from app.services.openapi.models import Model
 from app.services.test_generation.models import GeneratedTestCase
@@ -28,7 +29,7 @@ ENDPOINT_NOT_FOUND_CODE = "endpoint_not_found"
 
 _CODE = re.compile(r"[a-z][a-z0-9_]*")
 
-PreparationFailureSource = Literal["endpoint_lookup", "parameter_resolution", "request_preparation"]
+PreparationFailureSource = Literal["endpoint_lookup", "parameter_resolution", "request_preparation", "authentication"]
 
 
 class PreparationFailure(Model):
@@ -36,9 +37,11 @@ class PreparationFailure(Model):
 
     `source` says which step failed. `code` is the stable code of that step: the code of the
     parameter resolution error, the code of the request preparation error, or
-    `ENDPOINT_NOT_FOUND_CODE` when no endpoint matches the case. `location` and `name` are the
-    parameter location and the parameter or header name when the failure belongs to one, never
-    a value. `resolver_code` is the resolver's code when preparation failed because of it; it is allowed only
+    `ENDPOINT_NOT_FOUND_CODE` when no endpoint matches the case, or one of the `authentication_*`
+    codes when the source is `authentication` (no request is sent in that case). `location` and
+    `name` are the parameter location and the parameter or header name when the failure belongs
+    to one (for an authentication failure: the scheme name, or for a conflict the header, query
+    or cookie name), never a value. `resolver_code` is the resolver's code when preparation failed because of it; it is allowed only
     when `source` is `request_preparation`.
     """
 
@@ -64,6 +67,8 @@ class PreparationFailure(Model):
             raise ValueError("an endpoint lookup failure has the endpoint_not_found code")
         if self.resolver_code is not None and self.source != "request_preparation":
             raise ValueError("resolver_code is allowed only for a request_preparation failure")
+        if self.source == "authentication" and self.code not in AUTHENTICATION_FAILURE_CODES:
+            raise ValueError("an authentication failure has an authentication_* code")
         return self
 
 

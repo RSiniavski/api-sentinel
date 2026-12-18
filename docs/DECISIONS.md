@@ -311,4 +311,36 @@ The Test Execution Engine sends requests to APIs chosen by the user. Many legiti
 
 ---
 
+## ADR-014 — Authentication Execution
+
+**Status:** Accepted
+
+**Date:** 2026-12-18
+
+### Context
+
+Many APIs under test require credentials. Credentials are secrets: they must reach the outgoing request but must not be stored in generated tests, prepared requests, results, diagnostics or logs. The OpenAPI document says which schemes an operation requires and how they combine; it never holds the values.
+
+### Decision
+
+1. **Supported mechanisms.** `apiKey` in header, query or cookie; `http` `bearer`; `http` `basic` (UTF-8, Base64). OAuth2, OpenID Connect, mutualTLS, other `http` schemes, undeclared or unresolvable scheme names and unusable `apiKey` names (for example a header named `Content-Type`) are unsupported. No token is acquired or refreshed.
+2. **Credential lifecycle.** The caller supplies immutable `AuthenticationCredentials` (secret values are `SecretStr`), keyed by security scheme name, as a separate `credentials` argument of `execute_suite`. They are not part of `ExecutionConfig`, the API model, a generated suite or case, a `PreparedCase`, a diagnostic or a result. They exist only in memory for the run. Nothing is stored, and no UI or persistence exists for them.
+3. **Flow.** `prepare_case`, then `resolve_authentication`, then `apply_authentication`, then `execute_prepared_case(..., authentication=...)`. Resolution uses `GeneratedTestCase.security`, which already holds the effective security (inheritance and explicit disablement are decided by the Generator). The executor receives only the final secret-bearing `WireAuthentication` and adds it to the outgoing request; it does not decide which credentials apply.
+4. **Alternative selection.** Requirement objects are alternatives (OR); schemes inside one are all required (AND, applied completely or not at all). Alternatives are evaluated in declared order, and the first usable credentialed alternative wins. An anonymous alternative (an empty requirement object) is used only if no credentialed alternative is usable. If no alternative is usable the case fails and nothing is sent. No other alternative is tried after an HTTP response such as 401. A supplied credential that is invalid for a scheme of a candidate alternative fails the case; it is never skipped in favour of another alternative or of anonymous access. Credentials for scheme names that no case references are ignored and never sent.
+5. **Conflicts.** Authentication never overwrites, merges or duplicates a value. A conflict with a prepared header (case-insensitive), a prepared query name (after decoding the prepared query string), a prepared cookie (exact) or another selected scheme fails the case before any request. Request Preparation is unchanged: a header parameter named `Authorization`, `Cookie`, `Content-Type` or `Accept` still fails there.
+6. **Failures.** Authentication failures are preparation failures (`PreparationFailure` with source `authentication`), not transport failures. Codes: `authentication_credentials_missing`, `authentication_credentials_invalid`, `authentication_scheme_unsupported` (this includes an undeclared or unresolvable scheme name), `authentication_no_usable_alternative` (several alternatives, none usable) and `authentication_conflict`. They carry at most a scheme, header, query or cookie name, never a value. Other cases of the suite still run.
+7. **Validation levels.** Run-level, before anything is prepared or sent: structural errors of the credentials (duplicate scheme names, missing or empty required values, wrong structure or kind, control characters, a Basic user name containing a colon, a bearer token with leading or trailing whitespace) raise `CredentialConfigurationError`, whose message holds field paths and error types only. This holds for the constructors and for `model_validate`, `model_validate_json` and `model_validate_strings` of every credential model; no pydantic `ValidationError` (which keeps the rejected input) is exposed, and none is kept as cause or context. Direct use of pydantic internals such as a `TypeAdapter` is not covered. Per case: matching a credential to its scheme, location-specific API key rules, unsupported schemes, missing credentials and request conflicts. A Basic password may be empty.
+8. **Results.** `ExecutionResult.authentication` holds a non-secret `AuthenticationPlan` (selected alternative index or `None` for anonymous, and the applied scheme names, mechanisms, locations and names). It is `None` when no authentication was involved. `HttpResponse.url` is the prepared URL, so an API key sent in the query string is not exposed by it.
+
+### Consequences
+
+- API Sentinel does not insert supplied credentials into execution results. They do not appear in `repr`, `str`, JSON or `model_dump(mode="json")` of any model, in failure text, in the recorded plan, in the prepared request or in `HttpResponse.url`.
+- **Response echo.** Response data is stored as received and is not scrubbed automatically. A server may echo a credential in a response header or body, and it will then be present in the stored response data. So results can contain credential values that the server returned. Treat stored responses as potentially sensitive.
+- **HTTP, proxy and TLS.** Credentials are sent as configured. Over a plain `http://` URL, or through a proxy, they can be read on the wire, and with `verify_tls=False` a man in the middle can read them. This is documented, not blocked, because local and private targets are supported (ADR-013). Redirects are not followed, so credentials are never forwarded to another host. An API key in the query string can appear in server logs.
+- Python cannot wipe secret strings from memory, and an unexpected exception that propagates can show local values in a traceback.
+- Cases for unsupported schemes exist (the Generator accepts them) and fail explicitly with `authentication_scheme_unsupported`. They are never sent without authentication, unless the operation also declares an anonymous alternative.
+- The scheme alias resolution mirrors the Generator's rules in a small separate function instead of sharing its private code.
+
+---
+
 **Maintenance rule:** New significant architectural or technical decisions should be added as new ADR entries. Existing accepted decisions should not be silently rewritten; superseded decisions must retain their history.

@@ -735,7 +735,7 @@ def test_the_result_is_frozen_closed_and_strict() -> None:
         ExecutionResult(prepared=prepared(), response="200")  # type: ignore[arg-type]
     with pytest.raises(ValidationError):
         ExecutionResult(prepared=prepared(), failure="timeout")  # type: ignore[arg-type]
-    assert list(ExecutionResult.model_fields) == ["prepared", "response", "failure"]
+    assert list(ExecutionResult.model_fields) == ["prepared", "response", "failure", "authentication"]
 
 
 # Package ----------------------------------------------------------------------------------------
@@ -743,10 +743,18 @@ def test_the_result_is_frozen_closed_and_strict() -> None:
 
 def test_the_package_exports_only_the_public_names() -> None:
     assert sorted(package.__all__) == [
+        "ApiKeyCredential",
+        "AppliedScheme",
+        "AuthenticationCredentials",
+        "AuthenticationPlan",
+        "BasicCredential",
+        "BearerCredential",
         "CaseRunResult",
+        "CredentialConfigurationError",
         "ExecutionConfig",
         "ExecutionResult",
         "HttpResponse",
+        "NamedCredential",
         "PreparationFailure",
         "SuiteRunResult",
         "TransportFailure",

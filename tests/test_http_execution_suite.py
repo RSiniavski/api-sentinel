@@ -87,6 +87,7 @@ class Spy:
         self.prepare_calls: list[str] = []
         self.execute_calls: list[tuple[str, Any]] = []
         self.results: list[ExecutionResult] = []
+        self.authentications: list[Any] = []
         self.resolver_errors: dict[str, ParameterResolutionError] = {}
         self.prepare_errors: dict[str, Exception] = {}
         self.execute_override: Any = None
@@ -108,8 +109,9 @@ class Spy:
             raise self.prepare_errors[case.case_id]
         return self._real_prepare(case, serialization, base_url)
 
-    def _execute(self, prepared: PreparedCase, config: Any = None) -> Any:
+    def _execute(self, prepared: PreparedCase, config: Any = None, authentication: Any = None) -> Any:
         self.execute_calls.append((prepared.case.case_id, config))
+        self.authentications.append(authentication)
         if self.execute_override is not None:
             return self.execute_override(prepared)
         result = ExecutionResult(prepared=prepared, response=ok_response())

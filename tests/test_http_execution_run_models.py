@@ -90,7 +90,7 @@ def suite(results: tuple[CaseRunResult, ...] = (), **changes: Any) -> SuiteRunRe
 
 # PreparationFailure ------------------------------------------------------------------------------
 
-SOURCES = ["endpoint_lookup", "parameter_resolution", "request_preparation"]
+SOURCES = ["endpoint_lookup", "parameter_resolution", "request_preparation", "authentication"]
 
 
 def test_the_sources_are_exactly_the_approved_set() -> None:

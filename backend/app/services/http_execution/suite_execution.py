@@ -27,6 +27,13 @@ required before execution is exposed through an API or UI.
 
 from __future__ import annotations
 
+from app.services.http_execution.authentication import (
+    AuthenticationCredentials,
+    AuthenticationFailure,
+    apply_authentication,
+    resolve_authentication,
+    validate_credentials,
+)
 from app.services.http_execution.config import ExecutionConfig
 from app.services.http_execution.executor import execute_prepared_case
 from app.services.http_execution.run_models import (
@@ -54,6 +61,7 @@ def execute_suite(
     api: ApiModel,
     base_url: str,
     config: ExecutionConfig | None = None,
+    credentials: AuthenticationCredentials | None = None,
 ) -> SuiteRunResult:
     """Run every case of `suite` against `base_url`, in order, and report each outcome.
 
@@ -62,6 +70,13 @@ def execute_suite(
     any request is prepared or sent. `config` is passed unchanged to every request. The
     result holds one CaseRunResult per case, with `index` equal to its position and `case` the
     original object.
+
+    `credentials` are applied as described in `authentication.py`; they are separate from
+    `config`. A structurally invalid `credentials` raises before anything is prepared or sent
+    (TypeError for a wrong type, CredentialConfigurationError otherwise). Whether the credentials
+    fit the security of a case is decided per case: an authentication failure is a
+    `PreparationFailure` with source `authentication`, nothing is sent for that case, and the
+    other cases still run.
     """
     if not isinstance(suite, GeneratedTestSuite):
         raise TypeError("suite must be a GeneratedTestSuite")
@@ -71,6 +86,8 @@ def execute_suite(
         raise TypeError("base_url must be a str")
     if config is not None and not isinstance(config, ExecutionConfig):
         raise TypeError("config must be an ExecutionConfig")
+    if credentials is not None:
+        validate_credentials(credentials)
     if len(suite.cases) > MAX_SUITE_CASES:
         raise ValueError(f"a suite run is limited to {MAX_SUITE_CASES} cases")
     endpoints = _endpoint_index(api)
@@ -78,7 +95,7 @@ def execute_suite(
     resolved: dict[_EndpointKey, EndpointParameterSerialization | PreparationFailure] = {}
     results: list[CaseRunResult] = []
     for index, case in enumerate(suite.cases):
-        results.append(_run_case(index, case, api, endpoints, resolved, base_url, config))
+        results.append(_run_case(index, case, api, endpoints, resolved, base_url, config, credentials))
     return SuiteRunResult(
         api_title=suite.api_title,
         api_version=suite.api_version,
@@ -106,6 +123,7 @@ def _run_case(
     resolved: dict[_EndpointKey, EndpointParameterSerialization | PreparationFailure],
     base_url: str,
     config: ExecutionConfig | None,
+    credentials: AuthenticationCredentials | None = None,
 ) -> CaseRunResult:
     key = (case.path, case.method)
     endpoint = endpoints.get(key)
@@ -133,4 +151,13 @@ def _run_case(
             resolver_code=error.resolver_code,
         )
         return CaseRunResult(index=index, case=case, preparation_failure=failure)
-    return CaseRunResult(index=index, case=case, execution=execute_prepared_case(prepared, config))
+
+    selection = resolve_authentication(case.security, api.components.security_schemes, credentials)
+    if selection is None:
+        # No authentication is involved: the call is exactly the one made before authentication existed.
+        return CaseRunResult(index=index, case=case, execution=execute_prepared_case(prepared, config))
+    wire = apply_authentication(prepared.request, selection) if not isinstance(selection, AuthenticationFailure) else selection
+    if isinstance(wire, AuthenticationFailure):
+        failure = PreparationFailure(source="authentication", code=wire.code, location=wire.location, name=wire.name)
+        return CaseRunResult(index=index, case=case, preparation_failure=failure)
+    return CaseRunResult(index=index, case=case, execution=execute_prepared_case(prepared, config, authentication=wire))
